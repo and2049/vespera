@@ -11,4 +11,7 @@
   <key>CFBundleVersion</key><string>1</string>
   <key>NSMicrophoneUsageDescription</key><string>vespera processes live audio from your selected microphone or audio interface.</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>SUFeedURL</key><string>https://github.com/and2049/vespera/releases/latest/download/appcast.xml</string>
+  <key>SUPublicEDKey</key><string>DZh20YFYDvjmZkwC+r5jBKAK0lsq+ctGpAnG1niZzLs=</string>
 </dict></plist>

@@ -148,13 +148,17 @@ enum WindowLayout {
 struct VesperaWindow: View {
   @ObservedObject var audio: AudioController
   let presets: PresetController
+  let updates: AppUpdater
   @ObservedObject private var cabinets: CabinetCatalog
   @ObservedObject private var amps: AmpCatalog
   @State private var selectedTab: ModuleTab = .amp
 
-  init(audio: AudioController, presets: PresetController, tab: ModuleTab = .amp) {
+  init(
+    audio: AudioController, presets: PresetController, updates: AppUpdater, tab: ModuleTab = .amp
+  ) {
     self.audio = audio
     self.presets = presets
+    self.updates = updates
     _selectedTab = State(initialValue: tab)
     self.cabinets = audio.cabinets
     self.amps = audio.amps
@@ -260,7 +264,7 @@ struct VesperaWindow: View {
       if audio.showsSettings {
         ZStack {
           Theme.scrim.contentShape(Rectangle())
-          AudioSettingsView(audio: audio)
+          AudioSettingsView(audio: audio, updates: updates)
         }
       }
     }
@@ -268,10 +272,11 @@ struct VesperaWindow: View {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation {
   private var window: NSWindow?
   private var appearanceUpdates: AnyCancellable?
   private let audio = AudioController()
+  private let updates = AppUpdater()
   private lazy var presets = PresetController(
     audio: audio, store: PresetStore(directory: Self.presetDirectory), prompts: .standard)
 
@@ -290,6 +295,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
       title: "Audio Settings…", action: #selector(openAudioSettings), keyEquivalent: ",")
     settingsItem.target = self
     appMenu.addItem(settingsItem)
+    let updatesItem = NSMenuItem(
+      title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+    updatesItem.target = self
+    appMenu.addItem(updatesItem)
     appMenu.addItem(
       withTitle: "Quit vespera", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
     appItem.submenu = appMenu
@@ -309,7 +318,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
       [weak window] appearance in
       MainActor.assumeIsolated { window?.appearance = appearance.nsAppearance }
     }
-    let content = NSHostingView(rootView: VesperaWindow(audio: audio, presets: presets))
+    let content = NSHostingView(
+      rootView: VesperaWindow(audio: audio, presets: presets, updates: updates))
     content.sizingOptions = []
     window.contentView = content
     window.contentMinSize = WindowLayout.minimum
@@ -341,7 +351,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
 
   @objc private func openAudioSettings() { audio.showsSettings = true }
-  func applicationWillTerminate(_ notification: Notification) { audio.shutdown() }
+  @objc private func checkForUpdates() { updates.checkForUpdates() }
+
+  func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+    menuItem.action != #selector(checkForUpdates) || updates.state == .ready
+  }
+
+  func applicationWillTerminate(_ notification: Notification) {
+    audio.shutdown()
+    // AppKit ends termination with exit(), which runs the static destructors of every loaded
+    // plugin while that plugin's own threads are still running; hosted plugins crash there.
+    // Handlers run newest first, so this one ends the process before any of those destructors.
+    atexit {
+      CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+      fflush(nil)
+      _exit(0)
+    }
+  }
 }
 
 @main

@@ -10,6 +10,7 @@ let package = Package(
   name: "VesperaUI",
   platforms: [.macOS(.v14)],
   products: [.executable(name: "vespera", targets: ["VesperaUI"])],
+  dependencies: [.package(url: "https://github.com/sparkle-project/Sparkle", exact: "2.10.1")],
   targets: [
     .systemLibrary(name: "ModuleSDK", path: "ModuleSDK"),
     .target(
@@ -28,7 +29,10 @@ let package = Package(
     ),
     .executableTarget(
       name: "VesperaUI",
-      dependencies: ["ModuleSDK", "NativeGallery", "LayoutRenderer"],
+      dependencies: [
+        "ModuleSDK", "NativeGallery", "LayoutRenderer",
+        .product(name: "Sparkle", package: "Sparkle"),
+      ],
       path: ".",
       exclude: [
         "Tests", "ModuleSDK", "NativeGallery", "LayoutRenderer", "Info.plist", "build-app.sh",
@@ -40,7 +44,7 @@ let package = Package(
       linkerSettings: [
         .unsafeFlags([
           "-Xlinker", "-sectcreate", "-Xlinker", "__TEXT", "-Xlinker", "__info_plist", "-Xlinker",
-          infoPlist,
+          infoPlist, "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
         ])
       ]
     ),

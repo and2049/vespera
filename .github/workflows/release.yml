@@ -34,6 +34,60 @@ jobs:
           fi
           echo "tag=$subject" >> "$GITHUB_OUTPUT"
           echo "number=${subject#v}" >> "$GITHUB_OUTPUT"
+      - name: Check signing secrets
+        if: steps.version.outputs.tag
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.VESPERA_SPARKLE_PRIVATE_KEY }}
+          CERTIFICATE_P12: ${{ secrets.VESPERA_SIGNING_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.VESPERA_SIGNING_CERTIFICATE_PASSWORD }}
+        run: |
+          missing=()
+          [[ -n "$SPARKLE_PRIVATE_KEY" ]] || missing+=(VESPERA_SPARKLE_PRIVATE_KEY)
+          [[ -n "$CERTIFICATE_P12" ]] || missing+=(VESPERA_SIGNING_CERTIFICATE_P12)
+          [[ -n "$CERTIFICATE_PASSWORD" ]] || missing+=(VESPERA_SIGNING_CERTIFICATE_PASSWORD)
+          if (( ${#missing[@]} )); then
+            echo "::error::Missing release signing secrets: ${missing[*]}"
+            exit 1
+          fi
+          expected="$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' apps/macos/Info.plist)"
+          actual="$({ printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20'; printf '%s' "$SPARKLE_PRIVATE_KEY" | base64 -d; } \
+            | openssl pkey -inform DER -pubout -outform DER | tail -c 32 | base64)"
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::VESPERA_SPARKLE_PRIVATE_KEY does not match SUPublicEDKey in apps/macos/Info.plist"
+            exit 1
+          fi
+      - name: Import signing certificate
+        if: steps.version.outputs.tag
+        id: keychain
+        env:
+          CERTIFICATE_P12: ${{ secrets.VESPERA_SIGNING_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.VESPERA_SIGNING_CERTIFICATE_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(openssl rand -hex 24)"
+          printf '%s' "$CERTIFICATE_P12" | base64 -d > "$RUNNER_TEMP/signing.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -f pkcs12 -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+          rm -f "$RUNNER_TEMP/signing.p12"
+          identity="$(security find-certificate -c "vespera Code Signing" -Z "$keychain" | sed -n 's/^SHA-1 hash: //p')"
+          if [[ -z "$identity" ]]; then
+            echo "::error::The signing certificate has no 'vespera Code Signing' certificate"
+            exit 1
+          fi
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          cp /usr/bin/true "$RUNNER_TEMP/signing-check"
+          if ! codesign --force --timestamp=none --sign "$identity" --keychain "$keychain" "$RUNNER_TEMP/signing-check"; then
+            sw_vers
+            security list-keychains -d user
+            security find-identity "$keychain" | sed -E 's/[0-9A-F]{40}/<hash>/'
+            echo "::error::The imported certificate cannot sign on this runner"
+            exit 1
+          fi
+          echo "keychain=$keychain" >> "$GITHUB_OUTPUT"
+          echo "identity=$identity" >> "$GITHUB_OUTPUT"
       - name: Install Ninja
         if: steps.version.outputs.tag
         run: brew install ninja
@@ -42,6 +96,8 @@ jobs:
         env:
           VESPERA_CONFIGURATION: release
           VESPERA_VERSION: ${{ steps.version.outputs.number }}
+          VESPERA_SIGN_IDENTITY: ${{ steps.keychain.outputs.identity }}
+          VESPERA_SIGN_KEYCHAIN: ${{ steps.keychain.outputs.keychain }}
         run: |
           [[ "$(uname -m)" == arm64 ]]
           cmake --preset release
@@ -49,12 +105,37 @@ jobs:
           for binary in build/vespera.app/Contents/MacOS/*; do
             [[ "$(lipo -archs "$binary")" == arm64 ]]
           done
-      - name: Package
+          requirement="$(codesign -d -r- build/vespera.app 2>&1 | tail -1)"
+          echo "$requirement"
+          [[ "$requirement" == *'certificate leaf = H"'* ]]
+      - name: Package and sign update
         if: steps.version.outputs.tag
-        run: ditto -c -k --keepParent build/vespera.app "build/vespera-${{ steps.version.outputs.tag }}-macos-arm64.zip"
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.VESPERA_SPARKLE_PRIVATE_KEY }}
+          TAG: ${{ steps.version.outputs.tag }}
+          NUMBER: ${{ steps.version.outputs.number }}
+        run: |
+          archive="build/vespera-$TAG-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent build/vespera.app "$archive"
+          signature="$(printf '%s' "$SPARKLE_PRIVATE_KEY" | apps/macos/.build/artifacts/sparkle/Sparkle/bin/sign_update --ed-key-file - -p "$archive")"
+          { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'
+            /usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' build/vespera.app/Contents/Info.plist | base64 -d; } > "$RUNNER_TEMP/public.der"
+          printf '%s' "$signature" | base64 -d > "$RUNNER_TEMP/archive.sig"
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/public.der" -keyform DER -rawin \
+            -in "$archive" -sigfile "$RUNNER_TEMP/archive.sig"
+          gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$TAG" \
+            -f target_commitish="$SHA" --jq .body > build/release-notes.md
+          python3 -I .github/scripts/make-appcast.py --version "$NUMBER" --archive "$archive" \
+            --signature "$signature" \
+            --download-url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$(basename "$archive")" \
+            --release-url "https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG" \
+            --notes build/release-notes.md --output build/appcast.xml
       - name: Tag and publish release
         if: steps.version.outputs.tag
         run: |
           gh release create "${{ steps.version.outputs.tag }}" \
-            "build/vespera-${{ steps.version.outputs.tag }}-macos-arm64.zip" \
-            --target "$SHA" --title "${{ steps.version.outputs.tag }}" --generate-notes
+            "build/vespera-${{ steps.version.outputs.tag }}-macos-arm64.zip" build/appcast.xml \
+            --target "$SHA" --title "${{ steps.version.outputs.tag }}" --notes-file build/release-notes.md
+      - name: Remove signing keychain
+        if: always() && steps.keychain.outputs.keychain
+        run: security delete-keychain "${{ steps.keychain.outputs.keychain }}"

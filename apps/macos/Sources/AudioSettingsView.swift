@@ -3,11 +3,13 @@ import SwiftUI
 
 struct AudioSettingsView: View {
   @ObservedObject var audio: AudioController
+  @ObservedObject var updates: AppUpdater
   @State private var draft: AudioConfiguration
   @State private var expandedDropdown: String?
 
-  init(audio: AudioController) {
+  init(audio: AudioController, updates: AppUpdater) {
     self.audio = audio
+    self.updates = updates
     var configuration = audio.configuration
     configuration.monitor = true
     _draft = State(initialValue: configuration)
@@ -78,6 +80,8 @@ struct AudioSettingsView: View {
             audio.state == .requestingPermission
               || (try? draft.validate(devices: audio.devices)) == nil)
       }
+      SettingsDivider()
+      updatesSection
     }
     .uiSize(.standard)
     .frame(width: 620)
@@ -89,6 +93,31 @@ struct AudioSettingsView: View {
     .onChange(of: draft.outputDevice) { _, _ in
       draft.outputChannels = Array((output?.outputs ?? []).prefix(2).map(\.id))
       normalizeFormat()
+    }
+  }
+
+  @ViewBuilder private var updatesSection: some View {
+    HStack(alignment: .bottom, spacing: metrics.field_gap) {
+      SettingsField(label: "Version") {
+        SettingsCell { Text(updates.version) }
+      }.frame(maxWidth: .infinity)
+      HStack {
+        Spacer()
+        Button("Check for Updates…", action: updates.checkForUpdates)
+          .buttonStyle(SettingsButtonStyle())
+          .disabled(updates.state != .ready)
+      }.frame(maxWidth: .infinity)
+    }
+    if case .unavailable(let reason) = updates.state {
+      Text(reason).foregroundStyle(Theme.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+    } else {
+      Toggle(
+        "Automatically check for updates",
+        isOn: Binding(
+          get: { updates.automaticallyChecks }, set: { updates.setAutomaticallyChecks($0) })
+      )
+      .toggleStyle(SettingsCheckboxStyle())
     }
   }
 
