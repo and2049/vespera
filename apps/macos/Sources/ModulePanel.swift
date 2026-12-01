@@ -156,6 +156,8 @@ struct NativeModulePanel: NSViewRepresentable {
       contentSize = module.preferredViewSize
       insets = module.visualInsets
       super.init(frame: .zero)
+      // Module artwork keeps its authored colours whatever the window's appearance.
+      appearance = NSAppearance(named: .darkAqua)
       wantsLayer = true
       layer?.masksToBounds = true
       var failure: String?

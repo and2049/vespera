@@ -51,6 +51,58 @@ struct Configuration {
 };
 using Module = vespera::sdk::AudioUnitModule<Configuration>;
 
+// A plugin whose startup spans its preparation, prepared by a hook that lets the test act midway.
+struct Staged {
+  static constexpr uint32_t type = fake_au::type, subtype = fake_au::subtype,
+                            manufacturer = fake_au::manufacturer;
+  static constexpr const char *id = "test.fake-au.staged";
+  static constexpr const char *name = "Staged Fake Audio Unit";
+  static constexpr bool main_thread_lifecycle = true;
+  static constexpr const char *shared_engine = "test.fake-au.staged/1";
+  static constexpr uint32_t shared_stage = 1;
+  static inline std::function<void(vespera::sdk::Preparation &)> midway;
+  static bool prepare_instance(vespera::sdk::Preparation &steps) {
+    if (!steps.begin(256) || !steps.silence_frames(128)) {
+      return false;
+    }
+    if (midway) {
+      midway(steps);
+    }
+    return steps.silence_frames(128);
+  }
+  static constexpr auto parameters =
+      std::to_array<vs_parameter_descriptor>({{1, "Level", "", 0, 1, 1}});
+  static constexpr auto mapping = std::to_array<vespera::sdk::AudioUnitParameter>(
+      {{fake_au::active_parameter, "Active", 0, 1}});
+  static constexpr auto settings = std::array<vespera::sdk::AudioUnitSetting, 0>{};
+};
+
+// A main-thread-lifecycle plugin whose instances are reused from the host cache, kept until they
+// settle while a sibling instance is alive, and flushed by the readiness hook when reused.
+struct Reusing {
+  static constexpr uint32_t type = fake_au::type, subtype = fake_au::subtype,
+                            manufacturer = fake_au::manufacturer;
+  static constexpr const char *id = "test.fake-au.reusing";
+  static constexpr const char *name = "Reusing Fake Audio Unit";
+  static constexpr bool main_thread_lifecycle = true;
+  static constexpr bool reuse_instances = true;
+  static constexpr bool preserve_preparation_on_start = true;
+  static constexpr double startup_settle_seconds = .4;
+  static constexpr bool shared_retains_audio = true;
+  static constexpr const char *shared_engine = "test.fake-au.reusing/1";
+  static constexpr uint32_t shared_stage = 1;
+  static inline std::atomic<int> fresh_preparations = 0, reused_preparations = 0;
+  static bool prepare_instance(vespera::sdk::Preparation &steps) {
+    ++(steps.fresh() ? fresh_preparations : reused_preparations);
+    return steps.begin(256) && steps.silence_frames(256);
+  }
+  static constexpr auto parameters =
+      std::to_array<vs_parameter_descriptor>({{1, "Level", "", 0, 1, 1}});
+  static constexpr auto mapping = std::to_array<vespera::sdk::AudioUnitParameter>(
+      {{fake_au::active_parameter, "Active", 0, 1}});
+  static constexpr auto settings = std::array<vespera::sdk::AudioUnitSetting, 0>{};
+};
+
 // Writes values the plugin represents differently: a fractional index it truncates and a value
 // beyond the range it clamps.
 struct Represented : Configuration {
@@ -400,11 +452,149 @@ void only_fresh_instances_off_main_are_paced() {
   settle();
 }
 
+void disposal_waits_while_another_instance_starts() {
+  using Wrapper = vespera::sdk::AudioUnitModule<Staged>;
+  behave({});
+  void *first = nullptr, *second = nullptr;
+  check(Wrapper::api.create(&first) == VS_OK && Wrapper::api.create(&second) == VS_OK);
+  on_worker([&] {
+    check(prepare<Wrapper>(first) == VS_OK);
+    check(fake_au::open_instances() == 1);
+    Staged::midway = [&](vespera::sdk::Preparation &steps) {
+      Wrapper::api.destroy(first);
+      const auto until = Clock::now() + 150ms;
+      while (Clock::now() < until) {
+        check(steps.alive(2));
+        std::this_thread::sleep_for(5ms);
+      }
+      check(fake_au::open_instances() == 2);
+    };
+    check(prepare<Wrapper>(second) == VS_OK);
+    Staged::midway = nullptr;
+    const auto deadline = Clock::now() + 5s;
+    while (fake_au::open_instances() != 1 && Clock::now() < deadline) {
+      std::this_thread::sleep_for(5ms);
+    }
+    check(fake_au::open_instances() == 1);
+    Wrapper::api.destroy(second);
+  });
+  settle();
+}
+
+// Prepares a Reusing engine with the given active value (or none) and channel count.
+vs_result prepare_reusing(void *instance, const vs_host_instance_cache *cache, uint32_t channels,
+                          const float *active) {
+  using Wrapper = vespera::sdk::AudioUnitModule<Reusing>;
+  vs_prepare_info info{sizeof(info), 48000, 128, channels};
+  vs_module_timing timing{sizeof(timing), 0, 0};
+  const vs_shared_assignment state{fake_au::active_parameter, active ? *active : 0};
+  return Wrapper::shared_api()->engine_prepare(
+      instance, &info, cache, "fixture", VS_SHARED_RETAINS_AUDIO, nullptr, 0,
+      sizeof(vs_shared_target), active ? &state : nullptr, active ? 1 : 0, &timing);
+}
+
+void main_lifecycle_instances_are_reused() {
+  using Wrapper = vespera::sdk::AudioUnitModule<Reusing>;
+  behave({});
+  auto cache = std::make_shared<vespera::InstanceCache>();
+  auto client = cache->client(nullptr);
+  void *first = nullptr, *second = nullptr, *third = nullptr;
+  check(Wrapper::api.create(&first) == VS_OK && Wrapper::api.create(&second) == VS_OK &&
+        Wrapper::api.create(&third) == VS_OK);
+  const int opened = fake_au::counters().opened;
+  const float quarter = .25f;
+  on_worker([&] {
+    check(prepare_reusing(first, client.get(), 1, &quarter) == VS_OK);
+    check(Reusing::fresh_preparations == 1 && Reusing::reused_preparations == 0);
+    check(first_output<Wrapper>(first) == .125f);
+    Wrapper::api.release(first);
+    // Released, not disposed: the instance waits in the cache.
+    check(fake_au::open_instances() == 1 && cache->idle() == 1);
+    const int resets = fake_au::counters().resets;
+    // Reused: not recreated, every parameter restored to its captured default, reset, flushed.
+    check(prepare_reusing(first, client.get(), 1, nullptr) == VS_OK);
+    check(fake_au::counters().opened == opened + 1 && Reusing::reused_preparations == 1);
+    check(fake_au::counters().resets == resets + 1);
+    // The first block's discontinuity keeps the flushed state; later ones reset as usual.
+    check(first_output<Wrapper>(first, VS_PROCESS_DISCONTINUITY) == .5f);
+    check(fake_au::counters().resets == resets + 1);
+    first_output<Wrapper>(first, VS_PROCESS_DISCONTINUITY);
+    check(fake_au::counters().resets == resets + 2);
+    // A candidate prepared while the instance is in use creates another; once both are released,
+    // a later candidate reuses one of them.
+    check(prepare_reusing(second, client.get(), 1, &quarter) == VS_OK);
+    check(fake_au::counters().opened == opened + 2);
+    Wrapper::api.release(second);
+    Wrapper::api.release(first);
+    check(cache->idle() == 2);
+    check(prepare_reusing(third, client.get(), 1, &quarter) == VS_OK);
+    check(fake_au::counters().opened == opened + 2 && first_output<Wrapper>(third) == .125f);
+    Wrapper::api.release(third);
+    // Another channel count needs another instance.
+    check(prepare_reusing(third, client.get(), 2, &quarter) == VS_OK);
+    check(fake_au::counters().opened == opened + 3);
+    Wrapper::api.release(third);
+  });
+  for (auto *instance : {first, second, third}) {
+    Wrapper::api.destroy(instance);
+  }
+  client.reset();
+  cache.reset();
+  settle();
+}
+
+// An instance is disposed only once settled, or while no other instance of the component is alive.
+void disposal_waits_for_age_or_alone() {
+  using Wrapper = vespera::sdk::AudioUnitModule<Reusing>;
+  behave({});
+  const float half = .5f;
+  // Alone: disposed at once although young.
+  void *lone = nullptr;
+  check(Wrapper::api.create(&lone) == VS_OK);
+  on_worker([&] { check(prepare_reusing(lone, nullptr, 1, &half) == VS_OK); });
+  const auto destroyed = Clock::now();
+  Wrapper::api.destroy(lone);
+  while (fake_au::open_instances() != 0 && Clock::now() - destroyed < 2s) {
+    MainThread::wait(.005);
+  }
+  check(fake_au::open_instances() == 0 && Clock::now() - destroyed < 150ms);
+  // With a sibling alive: a young evicted instance waits until it has settled.
+  auto cache = std::make_shared<vespera::InstanceCache>(1);
+  auto client = cache->client(nullptr);
+  void *older = nullptr, *younger = nullptr;
+  check(Wrapper::api.create(&older) == VS_OK && Wrapper::api.create(&younger) == VS_OK);
+  const auto created = Clock::now();
+  on_worker([&] {
+    check(prepare_reusing(older, client.get(), 1, &half) == VS_OK);
+    check(prepare_reusing(younger, client.get(), 1, &half) == VS_OK);
+    Wrapper::api.release(younger);
+    Wrapper::api.release(older);
+  });
+  check(cache->idle() == 1);
+  while (Clock::now() - created < 300ms) {
+    MainThread::wait(.005);
+  }
+  check(fake_au::open_instances() == 2);
+  while (fake_au::open_instances() != 1 && Clock::now() - created < 2s) {
+    MainThread::wait(.005);
+  }
+  check(fake_au::open_instances() == 1 && Clock::now() - created >= 400ms);
+  Wrapper::api.destroy(older);
+  Wrapper::api.destroy(younger);
+  client.reset();
+  cache.reset();
+  settle();
+}
+
 }
 
 int main(int argc, char **argv) {
   fake_au::register_component();
   const std::pair<const char *, void (*)()> tests[] = {
+      {"disposal_waits_while_another_instance_starts",
+       disposal_waits_while_another_instance_starts},
+      {"main_lifecycle_instances_are_reused", main_lifecycle_instances_are_reused},
+      {"disposal_waits_for_age_or_alone", disposal_waits_for_age_or_alone},
       {"only_the_first_fresh_block_preserves_preparation",
        only_the_first_fresh_block_preserves_preparation},
       {"startup_work_completes_before_frame_zero", startup_work_completes_before_frame_zero},

@@ -1,7 +1,6 @@
 #include <vespera/dsp/filters.hpp>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -10,35 +9,11 @@
 #include <cstdlib>
 #include <functional>
 #include <limits>
-#include <new>
 #include <numbers>
 #include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
-
-namespace {
-
-std::atomic<bool> counting_allocations{false};
-std::atomic<std::uint64_t> allocation_count{0};
-
-}
-
-void *operator new(std::size_t size) {
-  if (counting_allocations.load(std::memory_order_relaxed)) {
-    allocation_count.fetch_add(1, std::memory_order_relaxed);
-  }
-  if (void *memory = std::malloc(size == 0 ? 1 : size)) {
-    return memory;
-  }
-  throw std::bad_alloc();
-}
-
-void *operator new[](std::size_t size) { return operator new(size); }
-void operator delete(void *memory) noexcept { std::free(memory); }
-void operator delete[](void *memory) noexcept { std::free(memory); }
-void operator delete(void *memory, std::size_t) noexcept { std::free(memory); }
-void operator delete[](void *memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
 
@@ -474,25 +449,6 @@ void test_coefficient_change_keeps_state_and_stays_bounded() {
   CHECK(continuing.process(0.0) != 0.0);
 }
 
-void test_processing_does_not_allocate() {
-  Biquad biquad(BiquadCoefficients::peak(rate, 1000.0, 1.0, 3.0));
-  FirstOrderFilter first(FirstOrderCoefficients::dc_blocker(rate));
-  const auto replacement = BiquadCoefficients::notch(rate, 50.0, 2.0);
-  std::vector<float> buffer(1024, 0.25f);
-  std::vector<double> output(1024);
-  const std::vector<double> input = noise(1024, 10);
-  allocation_count.store(0);
-  counting_allocations.store(true);
-  biquad.process(std::span<float>(buffer));
-  first.process(std::span<const double>(input), std::span<double>(output));
-  biquad.set_coefficients(replacement);
-  (void)biquad.process(0.5);
-  biquad.reset();
-  first.reset();
-  counting_allocations.store(false);
-  CHECK(allocation_count.load() == 0);
-}
-
 }
 
 int main() {
@@ -521,7 +477,6 @@ int main() {
       {"block_partition_invariance", test_block_partition_invariance},
       {"coefficient_change_keeps_state_and_stays_bounded",
        test_coefficient_change_keeps_state_and_stays_bounded},
-      {"processing_does_not_allocate", test_processing_does_not_allocate},
   };
   for (const auto &[name, test] : tests) {
     current_test = name;

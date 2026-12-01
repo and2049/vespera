@@ -10,6 +10,8 @@ struct ModuleParameter: Identifiable {
   let unit: String
   let minimum: Float
   let maximum: Float
+  /// The value a new instance starts with.
+  let defaultValue: Float
   /// The module's description of how the parameter's values are shown and which it takes.
   let display: VesperaParameterDisplay
 

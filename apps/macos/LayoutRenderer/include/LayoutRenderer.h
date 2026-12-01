@@ -24,6 +24,8 @@ typedef NS_ENUM(NSInteger, VesperaParameterKind) {
 @property(readonly) NSInteger steps;
 /// Whether the module's metadata describes this parameter.
 @property(readonly) BOOL described;
+/// Whether the metadata says how values are shown, with a display mapping or labels.
+@property(readonly) BOOL showsValues;
 - (NSString *)textForValue:(float)value;
 /// Reads text as a user types it; returns NO when it is not a value.
 - (BOOL)parseText:(NSString *)text value:(float *)value;

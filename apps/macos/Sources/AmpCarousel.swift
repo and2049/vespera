@@ -1,5 +1,24 @@
 import SwiftUI
 
+/// Shade behind the bottom row of the amp and cabinet pages, keeping the row legible over
+/// cabinet artwork.
+struct BottomScrim: View {
+  @Environment(\.colorScheme) private var colorScheme
+
+  var body: some View {
+    // Dark ink needs a pale field across the whole row, so the light scrim reaches full strength
+    // above the icons rather than at the bottom edge.
+    LinearGradient(
+      stops: [
+        .init(color: Theme.bottomScrim.opacity(0), location: 0),
+        .init(color: Theme.bottomScrim, location: colorScheme == .light ? 0.55 : 1),
+      ], startPoint: .top, endPoint: .bottom
+    )
+    .frame(height: 100)
+    .allowsHitTesting(false)
+  }
+}
+
 struct AmpCarousel: View {
   @ObservedObject var catalog: AmpCatalog
   var showsPanel = true
@@ -21,9 +40,7 @@ struct AmpCarousel: View {
         Spacer()
       }
       if showsPanel, cabinet != nil {
-        LinearGradient(colors: [.clear, .black.opacity(0.65)], startPoint: .top, endPoint: .bottom)
-          .frame(height: 100)
-          .allowsHitTesting(false)
+        BottomScrim()
       }
       VStack(spacing: 0) {
         if let error = catalog.error {

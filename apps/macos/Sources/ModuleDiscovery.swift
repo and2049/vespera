@@ -107,9 +107,14 @@ struct ModuleManifest: Codable {
     let layout: String
   }
   var ui: UserInterface? = nil
+  /// A cabinet's host-drawn microphone panel; see `CabinetPanelLayout`.
+  var cabinetPanel: CabinetPanel? = nil
   /// An amp's main-window background: a package-relative static PNG inside `resources`. Absent or
   /// null keeps the plain window colour.
   var windowBackground: String? = nil
+  /// An amp's window appearance, `light` or `dark`; absent or null chooses one from the window
+  /// background. Decoded as text so that discovery can reject an unknown value by name.
+  var appearance: String? = nil
   /// A Special FX module's `SpecialFXPlacement` raw value; absent or null means after the
   /// cabinet. Decoded as text so that discovery can reject an unknown value by name.
   var placement: String? = nil
@@ -300,6 +305,18 @@ struct ModuleManifest: Codable {
     return url
   }
 
+  /// The declared window appearance; only amps may declare one.
+  func declaredAppearance() throws -> WindowAppearance? {
+    guard let appearance else { return nil }
+    guard category == "amp" else {
+      throw AmpError.message("Only amps can declare an appearance: \(id)")
+    }
+    guard let value = WindowAppearance(rawValue: appearance) else {
+      throw AmpError.message("Invalid appearance \"\(appearance)\": use light or dark")
+    }
+    return value
+  }
+
   /// The manifest the package's EQ companion loads with, sharing the amp's resources.
   var equalizerManifest: ModuleManifest? {
     eq.map {
@@ -459,6 +476,10 @@ enum ModuleDiscovery {
               }
             }
             _ = try manifest.windowBackground(relativeTo: package)
+            _ = try manifest.declaredAppearance()
+            try ModuleManifest.validateCabinetPanelKeys(
+              try JSONSerialization.jsonObject(with: data))
+            _ = try manifest.cabinetPanelLayout(relativeTo: package)
             if let preview = manifest.cabinetPreview {
               let resource = try manifest.resource(preview, relativeTo: package)
               guard FileManager.default.fileExists(atPath: resource.path) else {

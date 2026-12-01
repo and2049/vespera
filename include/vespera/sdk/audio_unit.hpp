@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <new>
 #include <string>
 #include <string_view>
@@ -190,6 +191,9 @@ public:
     return (!failed_ && MainThread::alive(timeout_seconds)) || fail();
   }
   void wait(double seconds) { MainThread::wait(seconds); }
+  // False when the instance was reused from the host cache: it has run its startup work before
+  // and was reset; a module with reuse_instances flushes what that reset leaves.
+  bool fresh() const { return fresh_; }
   void log(std::string_view text) {
     std::fputs("Audio Unit preparation: ", stderr);
     std::fwrite(text.data(), 1, text.size(), stderr);
@@ -200,9 +204,10 @@ private:
   template <class> friend class AudioUnitModule;
   using Render = vs_result (*)(void *, const vs_process_block &);
   Preparation(AudioUnit unit, void *context, Render render, double &timestamp,
-              const vs_prepare_info &info)
+              const vs_prepare_info &info, bool fresh = true)
       : unit_(unit), context_(context), render_(render), timestamp_(timestamp),
-        rate_(info.sample_rate), channels_(info.channels), max_frames_(info.max_frames) {}
+        rate_(info.sample_rate), channels_(info.channels), max_frames_(info.max_frames),
+        fresh_(fresh) {}
   Preparation(const Preparation &) = delete;
   Preparation &operator=(const Preparation &) = delete;
   bool write_target(uint32_t id, float value) {
@@ -221,7 +226,7 @@ private:
   double rate_;
   uint64_t tail_floor_frames_ = 0;
   uint32_t channels_, max_frames_, remaining_ = 0;
-  bool started_ = false, failed_ = false;
+  bool started_ = false, failed_ = false, fresh_ = true;
   std::vector<float> silence_;
   std::array<std::vector<float>, 2> output_;
 };
@@ -323,12 +328,24 @@ struct RoutePin {
  * representation of them (see holds), and gives again only those it no longer holds.
  * Instances released off the main thread are disposed on it, where hosted plugins handle their
  * message-thread work, through a posted job that pins this library.
- * Optional main_thread_lifecycle runs creation and disposal on main and disables caching.
+ * Optional main_thread_lifecycle runs creation and disposal on main and disables caching unless
+ * reuse_instances is set.
  * The lifecycle lock serializes AU calls, not instance lifetimes: deferred teardown may run
  * after a later inline creation or a job from another library.
  * With it, prepare_instance(Preparation&) can replace preparation_seconds. It runs on the
  * preparing thread outside the lifecycle lock and returns false on readiness failure. A
  * readiness hook that renders must declare its frame budget with Preparation::begin first.
+ * Optional reuse_instances, with main_thread_lifecycle, returns released instances to the host
+ * cache instead of disposing them (uninitialized and detached on the main thread) and takes cached
+ * ones when preparing, as other wrappers do. Engines whose sections keep audio across Reset are
+ * reused too: the readiness hook, which runs for reused instances with Preparation::fresh() false
+ * after their parameters are restored and the instance is reset, must render enough silence to
+ * flush what Reset leaves. preserve_preparation_on_start then applies to reused instances too.
+ * Optional startup_settle_seconds, for plugins whose asynchronous startup work outlives
+ * preparation and crashes if the instance is disposed while another instance of the same
+ * component is alive: such an instance is disposed only once that long has passed since its
+ * creation or when it is the component's only live instance in the process. Until then its
+ * disposal is retried from a main run-loop timer; neither the main thread nor preparation waits.
  *
  * Idle instances go to the host's vs_host_instance_cache when it offers one, keyed by component
  * and instance policy variant, preparation policy and channel count; the cache disposes them
@@ -427,6 +444,23 @@ template <class Configuration> class AudioUnitModule {
       "prepare_instance replaces preparation_seconds");
   static_assert(!custom_prepare || main_lifecycle,
                 "prepare_instance requires main_thread_lifecycle to run outside the lock");
+  static constexpr bool reuse_instances = [] {
+    if constexpr (requires { Configuration::reuse_instances; }) {
+      return bool(Configuration::reuse_instances);
+    }
+    return false;
+  }();
+  static_assert(!reuse_instances || main_lifecycle,
+                "reuse_instances applies to main_thread_lifecycle wrappers, which otherwise never "
+                "cache; other wrappers always reuse");
+  static constexpr double settle_seconds = [] {
+    if constexpr (requires { Configuration::startup_settle_seconds; }) {
+      return double{Configuration::startup_settle_seconds};
+    }
+    return 0.0;
+  }();
+  static_assert(settle_seconds >= 0 && settle_seconds <= 600,
+                "startup_settle_seconds lies within [0, 600]");
   static constexpr uint32_t bypass_parameter = [] {
     if constexpr (bypassable) {
       return uint32_t{Configuration::bypass_parameter};
@@ -696,6 +730,29 @@ template <class Configuration> class AudioUnitModule {
   }();
   bool first_fresh_block_ = false;
   State state_ = State::idle;
+#ifdef __APPLE__
+  // When an instance may be disposed (startup_settle_seconds): once `settled` has passed, or while
+  // its mark is the component's only one. Default-constructed, it never waits.
+  struct Hold {
+    std::chrono::steady_clock::time_point settled{};
+    std::shared_ptr<PluginInstanceMark> mark;
+
+    std::chrono::steady_clock::duration remaining() const {
+      const auto now = std::chrono::steady_clock::now();
+      if (!mark || now >= settled || mark->alone()) {
+        return {};
+      }
+      return std::min<std::chrono::steady_clock::duration>(settled - now,
+                                                           std::chrono::milliseconds(100));
+    }
+  };
+  // What a cached instance of a reuse_instances wrapper carries through the host cache.
+  struct Retained {
+    CFDataRef defaults;
+    Hold hold;
+  };
+  Hold hold_;
+#endif
   std::array<float, count> values_{};
   uint32_t channels_ = 0;
   uint32_t max_frames_ = 0;
@@ -934,7 +991,15 @@ template <class Configuration> class AudioUnitModule {
       void *payload = nullptr;
       unit_ = static_cast<AudioUnit>(cache_->acquire(cache_->context, acquired_cache_key_.c_str(),
                                                      cache_signature_.c_str(), &payload));
-      defaults_ = static_cast<CFDataRef>(payload);
+      if constexpr (reuse_instances) {
+        if (auto *retained = static_cast<Retained *>(payload)) {
+          defaults_ = retained->defaults;
+          hold_ = std::move(retained->hold);
+          delete retained;
+        }
+      } else {
+        defaults_ = static_cast<CFDataRef>(payload);
+      }
       if (unit_) {
         reused = true;
         if constexpr (verified_on_reuse) {
@@ -959,6 +1024,14 @@ template <class Configuration> class AudioUnitModule {
       unit_ = nullptr;
       return VS_ERROR_PROCESS;
     }
+    if constexpr (settle_seconds > 0) {
+      hold_ = {std::chrono::steady_clock::now() +
+                   std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                       std::chrono::duration<double>(settle_seconds)),
+               std::make_shared<PluginInstanceMark>(four_cc(Configuration::type) +
+                                                    four_cc(Configuration::subtype) +
+                                                    four_cc(Configuration::manufacturer))};
+    }
     if constexpr (policed) {
       if (!Configuration::instance_policy.configure(unit_, channels)) {
         return VS_ERROR_UNSUPPORTED;
@@ -976,31 +1049,40 @@ template <class Configuration> class AudioUnitModule {
   // another thread lets that work run on a destroyed instance. Off the main thread the work is
   // posted, which pins this library until it has run. Without the lifecycle lock the instance and
   // what it references are abandoned rather than disposed unserialized. The main thread never
-  // waits for the lock: while another thread holds it, for example creating a plugin, the
-  // disposal is retried later from a main run-loop timer.
+  // waits: while another thread holds the lock, for example creating a plugin, another instance
+  // is still starting, or the instance's Hold has not been released, the disposal is retried
+  // later from a main run-loop timer.
   struct Disposal {
     AudioUnit unit;
     CFDataRef defaults;
     CallbackState *callbacks;
+    Hold hold{};
     double retry_seconds = .002;
 
     void operator()() {
-      PluginLifecycleLock lock(std::try_to_lock);
-      switch (unit ? lock.acquisition() : PluginLifecycleLock::Acquisition::held) {
-      case PluginLifecycleLock::Acquisition::busy: {
-        auto later = *this;
-        later.retry_seconds = std::min(retry_seconds * 2, .05);
-        if (!MainThread::post_after(retry_seconds, later)) {
+      if (const auto wait = unit ? hold.remaining() : std::chrono::steady_clock::duration{};
+          wait > std::chrono::steady_clock::duration{}) {
+        if (!MainThread::post_after(std::chrono::duration<double>(wait).count(), *this)) {
           std::fputs("Audio Unit: could not queue main-thread disposal\n", stderr);
         }
         return;
       }
+      PluginLifecycleLock lock(std::try_to_lock);
+      switch (unit ? lock.acquisition() : PluginLifecycleLock::Acquisition::held) {
+      case PluginLifecycleLock::Acquisition::busy:
+        retry();
+        return;
       case PluginLifecycleLock::Acquisition::failed:
         return;
       case PluginLifecycleLock::Acquisition::held:
+        if (unit && PluginStartup::in_progress()) {
+          retry();
+          return;
+        }
         if (unit && (AudioUnitUninitialize(unit), AudioComponentInstanceDispose(unit) != noErr)) {
           return;
         }
+        hold.mark.reset();
         delete callbacks;
         if (defaults) {
           CFRelease(defaults);
@@ -1008,10 +1090,19 @@ template <class Configuration> class AudioUnitModule {
         return;
       }
     }
+
+    void retry() const {
+      auto later = *this;
+      later.retry_seconds = std::min(retry_seconds * 2, .05);
+      if (!MainThread::post_after(retry_seconds, later)) {
+        std::fputs("Audio Unit: could not queue main-thread disposal\n", stderr);
+      }
+    }
   };
 
-  static void dispose_on_main(AudioUnit unit, CFDataRef defaults, CallbackState *callbacks) {
-    Disposal disposal{unit, defaults, callbacks};
+  static void dispose_on_main(AudioUnit unit, CFDataRef defaults, CallbackState *callbacks,
+                              Hold hold = {}) {
+    Disposal disposal{unit, defaults, callbacks, std::move(hold)};
     if (!unit || MainThread::on_main()) {
       disposal();
     } else if (!MainThread::post(disposal)) {
@@ -1021,7 +1112,14 @@ template <class Configuration> class AudioUnitModule {
 
   // Disposes an instance with its defaults snapshot on behalf of the host cache.
   static void dispose_for_cache(void *instance, void *payload) {
-    dispose_on_main(static_cast<AudioUnit>(instance), static_cast<CFDataRef>(payload), nullptr);
+    if constexpr (reuse_instances) {
+      auto *retained = static_cast<Retained *>(payload);
+      dispose_on_main(static_cast<AudioUnit>(instance), retained ? retained->defaults : nullptr,
+                      nullptr, retained ? std::move(retained->hold) : Hold{});
+      delete retained;
+    } else {
+      dispose_on_main(static_cast<AudioUnit>(instance), static_cast<CFDataRef>(payload), nullptr);
+    }
   }
 
   // Detaches the render and host callbacks, which point into this module, from an instance that
@@ -1035,14 +1133,56 @@ template <class Configuration> class AudioUnitModule {
                                 &callbacks, sizeof(callbacks)) == noErr;
   }
 
+  // A reuse_instances wrapper's released instance goes back to the cache: uninitialized and
+  // detached on the main thread under the lifecycle lock, then released outside it, because
+  // evicting another instance takes the lock. False leaves it to be disposed.
+  bool retain_in_cache() {
+    bool detached = false;
+    const auto job = [&] {
+      PluginLifecycleLock lock;
+      if (!lock) {
+        return;
+      }
+      if constexpr (accepts_midi) {
+        if (panic_midi() != VS_OK) {
+          return;
+        }
+      }
+      AudioUnitUninitialize(unit_);
+      detached = detach_callbacks();
+    };
+    if (MainThread::on_main()) {
+      job();
+    } else if (MainThread::call(job, 5) != MainThread::Result::done) {
+      return false;
+    }
+    if (!detached) {
+      return false;
+    }
+    delete std::exchange(callbacks_, nullptr);
+    auto *retained = new Retained{std::exchange(defaults_, nullptr), std::exchange(hold_, {})};
+    cache_->release(cache_->context, acquired_cache_key_.c_str(), cache_signature_.c_str(),
+                    std::exchange(unit_, nullptr), retained, dispose_for_cache);
+    held_notes_ = {};
+    acquired_cache_key_.clear();
+    cache_ = nullptr;
+    return true;
+  }
+
   // Returns the instance to the cache when it can be detached cleanly, otherwise disposes it.
   // The cache is called after the lifecycle lock is released because evicting takes it too.
   void detach(bool reusable) {
     if constexpr (main_lifecycle) {
+      if constexpr (reuse_instances) {
+        if (reusable && unit_ && cache_ && defaults_ && reusable_ && retain_in_cache()) {
+          return;
+        }
+      }
       dispose_on_main(std::exchange(unit_, nullptr), std::exchange(defaults_, nullptr),
-                      std::exchange(callbacks_, nullptr));
+                      std::exchange(callbacks_, nullptr), std::exchange(hold_, {}));
       held_notes_ = {};
       acquired_cache_key_.clear();
+      cache_ = nullptr;
       return;
     }
     AudioUnit cached = nullptr;
@@ -1311,7 +1451,7 @@ template <class Configuration> class AudioUnitModule {
           [](void *context, const vs_process_block &block) {
             return static_cast<AudioUnitModule *>(context)->render(block, 0, block.frames);
           },
-          sample_time_, info);
+          sample_time_, info, fresh_);
       if (!Configuration::prepare_instance(steps) || steps.failed_ || steps.remaining_) {
         return VS_ERROR_PROCESS;
       }
@@ -1434,6 +1574,7 @@ template <class Configuration> class AudioUnitModule {
       }
     };
     try {
+      const PluginStartup starting;
       vs_result result = VS_ERROR_PROCESS;
       if constexpr (main_lifecycle) {
         if (MainThread::call([&] { result = lifecycle(); }, 5) != MainThread::Result::done) {
@@ -1452,7 +1593,7 @@ template <class Configuration> class AudioUnitModule {
         }
       }
       if (result == VS_OK) {
-        first_fresh_block_ = fresh_;
+        first_fresh_block_ = fresh_ || reuse_instances;
         state_ = State::prepared;
       } else {
         sample_time_ = 0;
@@ -1853,12 +1994,12 @@ template <class Configuration> class AudioUnitModule {
     }
 #ifdef __APPLE__
     try {
-      if constexpr (!main_lifecycle) {
+      if constexpr (!main_lifecycle || reuse_instances) {
         self.cache_ = cache;
         self.cache_signature_ = signature;
       }
       return self.prepare_unit(*info, *timing, host_tempo || (flags & VS_SHARED_HOST_TEMPO), [&] {
-        self.reusable_ = !retains_audio && !(flags & VS_SHARED_RETAINS_AUDIO);
+        self.reusable_ = reuse_instances || (!retains_audio && !(flags & VS_SHARED_RETAINS_AUDIO));
         bool valid = true;
         const auto *bytes = reinterpret_cast<const uint8_t *>(shared_targets);
         for (uint32_t i = 0; valid && i < target_count; ++i) {

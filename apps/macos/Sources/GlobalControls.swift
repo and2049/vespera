@@ -5,14 +5,20 @@ import SwiftUI
 struct ControlKnob: View {
   let title: String
   @Binding var value: Double
-  let readout: GlobalReadout
+  let readout: any KnobReadout
   let defaultValue: Double
   var enabled = true
   var centerValue: Double? = nil
+  /// The dial's outer diameter; the global strip's knobs use the default.
+  var diameter: CGFloat = 58
+  var readoutFont = Theme.font(UISize.compact.metrics.font_size, weight: .semibold)
+  /// Whether the dial takes keyboard focus and steps with the arrow keys.
+  var keyboardAdjustable = false
   @State private var dragStart: Double?
   @State private var editor = GlobalReadoutEditor()
   @State private var pointer = ReadoutPointer()
   @FocusState private var fieldFocused: Bool
+  @FocusState private var dialFocused: Bool
 
   /// Pointer points of travel that cover the knob's full range while dragging.
   private static let dragTravel = 240.0
@@ -63,6 +69,7 @@ struct ControlKnob: View {
   }
 
   var body: some View {
+    let unit = diameter / 58
     VStack(spacing: 9) {
       ZStack {
         Circle()
@@ -81,12 +88,21 @@ struct ControlKnob: View {
           .padding(7)
         Rectangle()
           .fill(Theme.fill)
-          .frame(width: 2, height: 20)
-          .offset(y: -12)
+          .frame(width: 2, height: 20 * unit)
+          .offset(y: -12 * unit)
           .rotationEffect(.degrees(-135 + position * 270))
       }
-      .frame(width: 58, height: 58)
+      .frame(width: diameter, height: diameter)
       .contentShape(Circle())
+      .focusable(keyboardAdjustable)
+      .focusEffectDisabled()
+      .focused($dialFocused)
+      .focusRing(dialFocused, radius: diameter / 2)
+      .onKeyPress(keys: [.upArrow, .rightArrow, .downArrow, .leftArrow]) { press in
+        guard keyboardAdjustable else { return .ignored }
+        adjust([.upArrow, .rightArrow].contains(press.key) ? .increment : .decrement)
+        return .handled
+      }
       .gesture(
         DragGesture(minimumDistance: 0)
           .onChanged { gesture in
@@ -143,7 +159,7 @@ struct ControlKnob: View {
             .help("Click to type a value; drag vertically to adjust")
         }
       }
-      .font(Theme.font(UISize.compact.metrics.font_size, weight: .semibold))
+      .font(readoutFont)
     }
     .opacity(enabled ? 1 : Theme.disabledOpacity)
     .allowsHitTesting(enabled)
@@ -157,6 +173,8 @@ struct ControlKnob: View {
 struct CompactSwitch: View {
   let title: String
   @Binding var enabled: Bool
+  /// Pushes the switch to the trailing edge of the width the control is given.
+  var spread = false
 
   var body: some View {
     Button {
@@ -164,6 +182,7 @@ struct CompactSwitch: View {
     } label: {
       HStack(spacing: 6) {
         Text(title)
+        if spread { Spacer(minLength: 0) }
         ZStack(alignment: enabled ? .trailing : .leading) {
           Capsule()
             .fill(enabled ? Theme.primary : .clear)

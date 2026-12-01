@@ -45,7 +45,7 @@ let package = Package(
       ]
     ),
     .testTarget(
-      name: "VesperaUITests", dependencies: ["VesperaUI", "LayoutRenderer"], path: "Tests",
+      name: "VesperaUITests", dependencies: ["VesperaUI"], path: "Tests",
       exclude: ["Fixtures"], swiftSettings: [.unsafeFlags(["-Xcc", "-I\(sdkInclude)"])]),
   ]
 )

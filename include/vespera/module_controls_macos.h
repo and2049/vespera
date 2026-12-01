@@ -13,12 +13,29 @@
 #define VSStyledDropdown VS_UI_JOIN(VS_UI_PREFIX, StyledDropdown)
 #define VSStyledMenu VS_UI_JOIN(VS_UI_PREFIX, StyledMenu)
 
+// A fixed colour: the same value under every appearance.
 static inline NSColor *vs_ui_color(vs_ui_gray gray) {
   return [NSColor colorWithWhite:gray.white alpha:gray.alpha];
 }
 
 static inline NSColor *vs_ui_rgb_color(vs_ui_rgb rgb) {
   return [NSColor colorWithSRGBRed:rgb.red green:rgb.green blue:rgb.blue alpha:1];
+}
+
+static inline vs_ui_appearance vs_ui_appearance_of(NSAppearance *appearance) {
+  NSAppearanceName match = [appearance
+      bestMatchFromAppearancesWithNames:@[ NSAppearanceNameDarkAqua, NSAppearanceNameAqua ]];
+  return [match isEqualToString:NSAppearanceNameAqua] ? VS_UI_APPEARANCE_LIGHT
+                                                      : VS_UI_APPEARANCE_DARK;
+}
+
+// A palette role, resolved against the appearance it is drawn in: for example
+// vs_ui_color(&vs_ui_palette::text_primary).
+static inline NSColor *vs_ui_color(vs_ui_gray vs_ui_palette::*role) {
+  return [NSColor colorWithName:nil
+                dynamicProvider:^NSColor *(NSAppearance *appearance) {
+                  return vs_ui_color(vs_ui_palette_for(vs_ui_appearance_of(appearance)).*role);
+                }];
 }
 
 static inline NSFont *vs_ui_font(double size) {
@@ -62,14 +79,14 @@ static inline CGFloat vs_ui_label_width(NSString *text, vs_ui_size size) {
 static inline NSTextField *vs_ui_label(NSString *text, vs_ui_size size) {
   NSTextField *label = [NSTextField labelWithString:text];
   label.font = vs_ui_font(vs_ui_metrics_for(size).label_font_size);
-  label.textColor = vs_ui_color(VS_UI_TEXT_LABEL);
+  label.textColor = vs_ui_color(&vs_ui_palette::text_label);
   label.lineBreakMode = NSLineBreakByTruncatingTail;
   return label;
 }
 
 static inline void vs_ui_style_value_field(NSTextField *field, vs_ui_size size) {
   field.font = vs_ui_value_font(vs_ui_metrics_for(size).value_font_size);
-  field.textColor = vs_ui_color(VS_UI_TEXT_PRIMARY);
+  field.textColor = vs_ui_color(&vs_ui_palette::text_primary);
   field.alignment = NSTextAlignmentCenter;
   field.bordered = NO;
   field.drawsBackground = NO;
@@ -82,7 +99,7 @@ static inline void vs_ui_draw_focus(NSRect rect, CGFloat radius) {
                         xRadius:radius
                         yRadius:radius];
   ring.lineWidth = VS_UI_FOCUS_WIDTH;
-  [vs_ui_color(VS_UI_FOCUS) setStroke];
+  [vs_ui_color(&vs_ui_palette::focus) setStroke];
   [ring stroke];
 }
 
@@ -122,12 +139,13 @@ static inline BOOL vs_ui_has_focus(NSView *view) {
         [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 1, 1)
                                         xRadius:VS_UI_METRICS_STANDARD.corner_radius
                                         yRadius:VS_UI_METRICS_STANDARD.corner_radius];
-    [vs_ui_color(on ? VS_UI_FILL_STRONG : VS_UI_SURFACE_INSET) setFill];
+    [vs_ui_color(on ? &vs_ui_palette::fill_strong : &vs_ui_palette::surface_inset) setFill];
     [box fill];
     vs_ui_draw_line(self.title, self.bounds, vs_ui_font(compact.label_font_size + 1),
-                    vs_ui_color(on ? VS_UI_TEXT_ON_FILL : VS_UI_TEXT_LABEL), NSTextAlignmentCenter);
+                    vs_ui_color(on ? &vs_ui_palette::text_on_fill : &vs_ui_palette::text_label),
+                    NSTextAlignmentCenter);
   } else {
-    NSColor *ink = vs_ui_color(on ? VS_UI_FILL_STRONG : VS_UI_TEXT_SECONDARY);
+    NSColor *ink = vs_ui_color(on ? &vs_ui_palette::fill_strong : &vs_ui_palette::text_secondary);
     CGFloat y = (self.bounds.size.height - 12) / 2;
     NSRect track = NSMakeRect(self.bounds.size.width - 23, y, 22, 12);
     NSBezierPath *capsule = [NSBezierPath bezierPathWithRoundedRect:track
@@ -139,7 +157,7 @@ static inline BOOL vs_ui_has_focus(NSView *view) {
       [ink setFill];
       [capsule fill];
     }
-    [vs_ui_color(on ? VS_UI_TEXT_ON_FILL : VS_UI_TEXT_LABEL) setFill];
+    [vs_ui_color(on ? &vs_ui_palette::text_on_fill : &vs_ui_palette::text_label) setFill];
     [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(track.origin.x + (on ? 12 : 2), y + 2, 8, 8)]
         fill];
     vs_ui_draw_line(self.title, NSMakeRect(0, 0, NSMinX(track) - 4, self.bounds.size.height),
@@ -179,13 +197,13 @@ static inline BOOL vs_ui_has_focus(NSView *view) {
                                                         xRadius:metrics.checkbox_radius
                                                         yRadius:metrics.checkbox_radius];
   if (on) {
-    [vs_ui_color(VS_UI_FILL_STRONG) setFill];
+    [vs_ui_color(&vs_ui_palette::fill_strong) setFill];
     [shape fill];
-    vs_ui_draw_check(box, vs_ui_color(VS_UI_TEXT_ON_FILL));
+    vs_ui_draw_check(box, vs_ui_color(&vs_ui_palette::text_on_fill));
   } else {
-    [vs_ui_color(VS_UI_SURFACE_INSET_HOVER) setFill];
+    [vs_ui_color(&vs_ui_palette::surface_inset_hover) setFill];
     [shape fill];
-    [vs_ui_color(VS_UI_FILL_OFF_BORDER) setStroke];
+    [vs_ui_color(&vs_ui_palette::fill_off_border) setStroke];
     [shape stroke];
   }
   if (vs_ui_has_focus(self)) {
@@ -193,9 +211,10 @@ static inline BOOL vs_ui_has_focus(NSView *view) {
   }
   if (self.title.length > 0) {
     CGFloat x = side + metrics.label_gap;
-    vs_ui_draw_line(
-        self.title, NSMakeRect(x, 0, self.bounds.size.width - x, self.bounds.size.height),
-        vs_ui_font(metrics.font_size), vs_ui_color(VS_UI_TEXT_LABEL), NSTextAlignmentLeft);
+    vs_ui_draw_line(self.title,
+                    NSMakeRect(x, 0, self.bounds.size.width - x, self.bounds.size.height),
+                    vs_ui_font(metrics.font_size), vs_ui_color(&vs_ui_palette::text_label),
+                    NSTextAlignmentLeft);
   }
 }
 - (BOOL)becomeFirstResponder {
@@ -271,15 +290,16 @@ static inline BOOL vs_ui_has_focus(NSView *view) {
   NSBezierPath *box = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, .5, .5)
                                                       xRadius:metrics.corner_radius
                                                       yRadius:metrics.corner_radius];
-  [vs_ui_color(active ? VS_UI_SURFACE_INSET_HOVER : VS_UI_SURFACE_INSET) setFill];
+  [vs_ui_color(active ? &vs_ui_palette::surface_inset_hover : &vs_ui_palette::surface_inset)
+      setFill];
   [box fill];
   if (active) {
-    [vs_ui_color(VS_UI_BORDER_HOVER) setStroke];
+    [vs_ui_color(&vs_ui_palette::border_hover) setStroke];
     box.lineWidth = VS_UI_BORDER_WIDTH;
     [box stroke];
   }
   vs_ui_draw_line(self.titleOfSelectedItem ? self.titleOfSelectedItem : @"", [self titleRect],
-                  vs_ui_font(metrics.font_size), vs_ui_color(VS_UI_TEXT_PRIMARY),
+                  vs_ui_font(metrics.font_size), vs_ui_color(&vs_ui_palette::text_primary),
                   NSTextAlignmentLeft);
   CGFloat x = self.bounds.size.width - metrics.horizontal_padding - 5,
           y = self.bounds.size.height / 2;
@@ -288,7 +308,7 @@ static inline BOOL vs_ui_has_focus(NSView *view) {
   [chevron moveToPoint:NSMakePoint(x - 4, y - 2 * direction)];
   [chevron lineToPoint:NSMakePoint(x, y + 2 * direction)];
   [chevron lineToPoint:NSMakePoint(x + 4, y - 2 * direction)];
-  [vs_ui_color(VS_UI_TEXT_SECONDARY) setStroke];
+  [vs_ui_color(&vs_ui_palette::text_secondary) setStroke];
   chevron.lineWidth = 1.5;
   [chevron stroke];
   if (vs_ui_has_focus(self)) {
@@ -453,9 +473,9 @@ static inline BOOL vs_ui_has_focus(NSView *view) {
   NSBezierPath *box = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.menuRect, .5, .5)
                                                       xRadius:radius
                                                       yRadius:radius];
-  [vs_ui_color(VS_UI_SURFACE_INSET) setFill];
+  [vs_ui_color(&vs_ui_palette::surface_inset) setFill];
   [box fill];
-  [vs_ui_color(VS_UI_BORDER) setStroke];
+  [vs_ui_color(&vs_ui_palette::border) setStroke];
   box.lineWidth = VS_UI_BORDER_WIDTH;
   [box stroke];
   CGFloat rowHeight = [self rowHeight];
@@ -468,12 +488,13 @@ static inline BOOL vs_ui_has_focus(NSView *view) {
     NSMenuItem *item = [self.owner itemAtIndex:i];
     BOOL selected = i == self.owner.indexOfSelectedItem;
     if (i == self.highlighted && item.enabled) {
-      [vs_ui_color(VS_UI_SURFACE_HIGHLIGHT) setFill];
+      [vs_ui_color(&vs_ui_palette::surface_highlight) setFill];
       [[NSBezierPath bezierPathWithRoundedRect:row
                                        xRadius:metrics.corner_radius - 2
                                        yRadius:metrics.corner_radius - 2] fill];
     }
-    NSColor *ink = vs_ui_color(selected ? VS_UI_TEXT_PRIMARY : VS_UI_TEXT_LABEL);
+    NSColor *ink =
+        vs_ui_color(selected ? &vs_ui_palette::text_primary : &vs_ui_palette::text_label);
     if (!item.enabled) {
       ink = [ink colorWithAlphaComponent:VS_UI_OPACITY_DISABLED];
     }
@@ -488,7 +509,7 @@ static inline BOOL vs_ui_has_focus(NSView *view) {
       CGFloat side = metrics.checkbox_size;
       vs_ui_draw_check(NSMakeRect(NSMaxX(row) - accessory + (accessory - side) / 2,
                                   NSMidY(row) - side / 2, side, side),
-                       vs_ui_color(VS_UI_FILL_STRONG));
+                       vs_ui_color(&vs_ui_palette::fill_strong));
     }
   }
 }

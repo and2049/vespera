@@ -13,6 +13,39 @@
 
 namespace vespera::sdk {
 
+namespace lifecycle_detail {
+
+// Opens a new description of this process's lock file `name`, or returns -1.
+inline int open_lock_file(const char *name) noexcept {
+#if defined(__APPLE__) || defined(__linux__)
+  try {
+#if defined(VESPERA_PLUGIN_LIFECYCLE_DIRECTORY)
+    const std::string base = VESPERA_PLUGIN_LIFECYCLE_DIRECTORY;
+#elif defined(__APPLE__)
+    char buffer[1024];
+    const size_t length = confstr(_CS_DARWIN_USER_TEMP_DIR, buffer, sizeof(buffer));
+    const std::string base =
+        length > 0 && length <= sizeof(buffer) ? std::string(buffer) : std::string();
+#else
+    const std::string base = "/tmp/";
+#endif
+    if (base.empty()) {
+      return -1;
+    }
+    const std::string path = base + (base.back() == '/' ? "" : "/") + "vespera-plugin-" + name +
+                             "-" + std::to_string(getpid()) + ".lock";
+    return open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  } catch (...) {
+    return -1;
+  }
+#else
+  static_cast<void>(name);
+  return -1;
+#endif
+}
+
+}
+
 /*
  * Process-wide lock serializing hosted plugin lifecycle calls: creating, configuring,
  * initializing, uninitializing and disposing instances. Some plugins crash when these overlap on
@@ -74,29 +107,11 @@ private:
     int depth = 0;
     int descriptor = -1;
 
-    static std::string directory() {
-#if defined(VESPERA_PLUGIN_LIFECYCLE_DIRECTORY)
-      return VESPERA_PLUGIN_LIFECYCLE_DIRECTORY;
-#elif defined(__APPLE__)
-      char path[1024];
-      const size_t length = confstr(_CS_DARWIN_USER_TEMP_DIR, path, sizeof(path));
-      return length > 0 && length <= sizeof(path) ? std::string(path) : std::string();
-#else
-      return "/tmp/";
-#endif
-    }
-
     Attempt acquire_file(bool wait) noexcept {
 #if defined(__APPLE__) || defined(__linux__)
       try {
         if (descriptor < 0) {
-          const std::string base = directory();
-          if (base.empty()) {
-            return Attempt::failed;
-          }
-          const std::string path = base + (base.back() == '/' ? "" : "/") +
-                                   "vespera-plugin-lifecycle-" + std::to_string(getpid()) + ".lock";
-          descriptor = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+          descriptor = lifecycle_detail::open_lock_file("lifecycle");
           if (descriptor < 0) {
             return Attempt::failed;
           }
@@ -141,6 +156,132 @@ private:
   }
 
   Acquisition acquisition_ = Acquisition::failed;
+};
+
+/*
+ * Marks a hosted plugin instance as starting, from before its creation until its preparation
+ * has finished. Some plugins crash when another instance is disposed while one is starting, and
+ * preparation runs outside the lifecycle lock so that the main thread stays available to it.
+ * Disposal, holding the lifecycle lock, asks in_progress() and retries later while it is true.
+ *
+ * Every mark holds a shared flock(2) on its own description of a per-process file, so marks from
+ * separately loaded libraries are all seen; in_progress() tries an exclusive lock on another
+ * description. When the file cannot be opened nothing is marked and nothing is seen.
+ */
+class PluginStartup {
+public:
+  PluginStartup() noexcept : descriptor_(lifecycle_detail::open_lock_file("startup")) {
+#if defined(__APPLE__) || defined(__linux__)
+    while (descriptor_ >= 0 && flock(descriptor_, LOCK_SH) != 0) {
+      if (errno != EINTR) {
+        close(descriptor_);
+        descriptor_ = -1;
+      }
+    }
+#endif
+  }
+  ~PluginStartup() {
+#if defined(__APPLE__) || defined(__linux__)
+    if (descriptor_ >= 0) {
+      close(descriptor_);
+    }
+#endif
+  }
+  PluginStartup(const PluginStartup &) = delete;
+  PluginStartup &operator=(const PluginStartup &) = delete;
+
+  static bool in_progress() noexcept {
+#if defined(__APPLE__) || defined(__linux__)
+    static const int probe = lifecycle_detail::open_lock_file("startup");
+    if (probe < 0) {
+      return false;
+    }
+    while (flock(probe, LOCK_EX | LOCK_NB) != 0) {
+      if (errno != EINTR) {
+        return errno == EWOULDBLOCK;
+      }
+    }
+    flock(probe, LOCK_UN);
+#endif
+    return false;
+  }
+
+private:
+  int descriptor_ = -1;
+};
+
+/*
+ * Marks one live instance of a hosted plugin component for as long as the mark exists, so that a
+ * disposal can tell whether other instances of the same component are alive in the process, from
+ * any library. Every mark holds a shared flock(2) on its own description of a per-process file
+ * named after the component. Marks are created and asked on the main thread, where the instances
+ * they mark are created and disposed, so the answer cannot change before the caller acts on it.
+ * When the file cannot be opened the mark is empty and never reports being alone.
+ */
+class PluginInstanceMark {
+public:
+  explicit PluginInstanceMark(std::string component) noexcept : component_(std::move(component)) {
+    descriptor_ = open_shared();
+  }
+  ~PluginInstanceMark() {
+#if defined(__APPLE__) || defined(__linux__)
+    if (descriptor_ >= 0) {
+      close(descriptor_);
+    }
+#endif
+  }
+  PluginInstanceMark(const PluginInstanceMark &) = delete;
+  PluginInstanceMark &operator=(const PluginInstanceMark &) = delete;
+
+  // True when no other mark of the component exists.
+  bool alone() noexcept {
+#if defined(__APPLE__) || defined(__linux__)
+    if (descriptor_ < 0) {
+      return false;
+    }
+    close(descriptor_);
+    descriptor_ = -1;
+    bool result = false;
+    try {
+      const int probe = lifecycle_detail::open_lock_file(("instances-" + component_).c_str());
+      if (probe >= 0) {
+        int locked;
+        while ((locked = flock(probe, LOCK_EX | LOCK_NB)) != 0 && errno == EINTR) {
+        }
+        result = locked == 0;
+        close(probe);
+      }
+    } catch (...) {
+    }
+    descriptor_ = open_shared();
+    return result && descriptor_ >= 0;
+#else
+    return false;
+#endif
+  }
+
+private:
+  int open_shared() const noexcept {
+#if defined(__APPLE__) || defined(__linux__)
+    try {
+      int descriptor = lifecycle_detail::open_lock_file(("instances-" + component_).c_str());
+      while (descriptor >= 0 && flock(descriptor, LOCK_SH) != 0) {
+        if (errno != EINTR) {
+          close(descriptor);
+          descriptor = -1;
+        }
+      }
+      return descriptor;
+    } catch (...) {
+      return -1;
+    }
+#else
+    return -1;
+#endif
+  }
+
+  std::string component_;
+  int descriptor_ = -1;
 };
 
 }

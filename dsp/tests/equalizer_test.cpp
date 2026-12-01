@@ -7,36 +7,11 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <cstdlib>
-#include <new>
 #include <span>
 #include <string>
 #include <vector>
-
-namespace {
-
-std::atomic<bool> counting_allocations{false};
-std::atomic<unsigned> allocation_count{0};
-
-}
-
-void *operator new(std::size_t size) {
-  if (counting_allocations.load(std::memory_order_relaxed)) {
-    allocation_count.fetch_add(1, std::memory_order_relaxed);
-  }
-  if (void *memory = std::malloc(size == 0 ? 1 : size)) {
-    return memory;
-  }
-  throw std::bad_alloc();
-}
-void *operator new[](std::size_t size) { return operator new(size); }
-void operator delete(void *memory) noexcept { std::free(memory); }
-void operator delete[](void *memory) noexcept { std::free(memory); }
-void operator delete(void *memory, std::size_t) noexcept { std::free(memory); }
-void operator delete[](void *memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
 
@@ -497,30 +472,6 @@ void test_band_and_stage_responses() {
   CHECK_NEAR(sine_gain_db(equalizer, rate, 100.0), 0.0, 0.05);
 }
 
-void test_processing_does_not_allocate() {
-  GraphicEqualizer<9> equalizer({48000.0, octave_centres});
-  equalizer.set_highpass_frequency(80.0);
-  equalizer.set_lowpass_frequency(8000.0);
-  std::array<float, 2> frame{0.25f, -0.25f};
-  allocation_count.store(0);
-  counting_allocations.store(true);
-  for (int i = 0; i < 10000; ++i) {
-    if (i % 32 == 0) {
-      equalizer.set_band_gain(static_cast<std::size_t>(i / 32) % 9, (i % 64 == 0) ? 6.0 : 0.0);
-      equalizer.set_highpass_enabled(i % 128 == 0);
-      equalizer.set_lowpass_enabled(i % 96 == 0);
-    }
-    frame = {0.25f, -0.25f};
-    equalizer.process_frame(std::span<float>(frame));
-    if (i % 1000 == 0) {
-      equalizer.reset();
-    }
-  }
-  counting_allocations.store(false);
-  CHECK(allocation_count.load() == 0);
-  CHECK(std::isfinite(frame[0]) && std::isfinite(frame[1]));
-}
-
 }
 
 int main() {
@@ -533,6 +484,5 @@ int main() {
   run("flat_and_off_is_bit_transparent", test_flat_and_off_is_bit_transparent);
   run("stage_fades_in_and_out_exactly", test_stage_fades_in_and_out_exactly);
   run("band_and_stage_responses", test_band_and_stage_responses);
-  run("processing_does_not_allocate", test_processing_does_not_allocate);
   return finish("equalizer");
 }

@@ -5,10 +5,19 @@ struct SettingsOption: Identifiable, Equatable {
   let title: String
   /// Options sharing a group are reached through one expandable top-level menu row.
   let group: String?
+  /// What accessibility reads for the option when `title` is an abbreviation.
+  let accessibilityName: String?
+  /// A disabled option is listed, and shown when it is the selection, but cannot be chosen.
+  let enabled: Bool
 
-  init(id: String, title: String, group: String? = nil) {
+  init(
+    id: String, title: String, group: String? = nil, accessibilityName: String? = nil,
+    enabled: Bool = true
+  ) {
     self.id = id
     self.title = title
+    self.accessibilityName = accessibilityName
+    self.enabled = enabled
     let group = group?.trimmingCharacters(in: .whitespacesAndNewlines)
     self.group = group?.isEmpty == false ? group : nil
   }
@@ -98,19 +107,21 @@ struct SettingsMenuContent {
     return rows.first { $0.id != .back }?.id
   }
 
+  /// The next row in `direction` that can be activated; at either end the highlight stays.
   func highlight(
     after current: SettingsMenuRow.ID?, moving direction: Int, at level: SettingsMenuLevel
   ) -> SettingsMenuRow.ID? {
     let rows = rows(at: level)
-    guard !rows.isEmpty else { return nil }
     guard let index = rows.firstIndex(where: { $0.id == current }) else {
-      return (direction > 0 ? rows.first : rows.last)?.id
+      return (direction > 0 ? rows.first(where: \.enabled) : rows.last(where: \.enabled))?.id
     }
-    return rows[min(max(index + direction, 0), rows.count - 1)].id
+    var next = index + direction
+    while rows.indices.contains(next), !rows[next].enabled { next += direction }
+    return rows.indices.contains(next) ? rows[next].id : rows[index].id
   }
 
   func action(for id: SettingsMenuRow.ID, at level: SettingsMenuLevel) -> SettingsMenuAction? {
-    guard let row = rows(at: level).first(where: { $0.id == id }) else { return nil }
+    guard let row = rows(at: level).first(where: { $0.id == id }), row.enabled else { return nil }
     switch row {
     case .back: return .show(.root)
     case .group(let name, _, _): return .show(.group(name))
@@ -120,6 +131,12 @@ struct SettingsMenuContent {
 }
 
 extension SettingsMenuRow {
+  /// Whether activating the row does anything: every row except a disabled option.
+  var enabled: Bool {
+    if case .option(let option) = self { return option.enabled }
+    return true
+  }
+
   fileprivate func holdsSelection(_ selection: String) -> Bool {
     switch self {
     case .back: false
@@ -305,8 +322,9 @@ struct SettingsDropdown: View {
     .onHover { hovered = $0 }
     .accessibilityLabel(title)
     .accessibilityValue(
-      selected.map { option in option.group.map { "\(option.title), \($0)" } ?? option.title }
-        ?? "No selection"
+      selected.map { option in
+        option.accessibilityName ?? option.group.map { "\(option.title), \($0)" } ?? option.title
+      } ?? "No selection"
     )
     .help(
       helpText ?? selected.flatMap { option in option.group.map { "\($0) — \(option.title)" } }
@@ -427,8 +445,9 @@ private struct SettingsDropdownMenu: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(!row.enabled)
             .modifier(MenuRowAccessibility(row: row, selection: dropdown.selection))
-            .onHover { if $0 { highlighted = row.id } }
+            .onHover { if $0, row.enabled { highlighted = row.id } }
             .id(row.id)
           }
         }.padding(Theme.menuInset)
@@ -518,7 +537,7 @@ private struct SettingsDropdownMenu: View {
       let selected = option.id == dropdown.selection
       HStack(spacing: 0) {
         Text(option.title).lineLimit(1).truncationMode(.tail)
-          .foregroundStyle(selected ? Theme.primary : Theme.label)
+          .foregroundStyle(!option.enabled ? Theme.muted : selected ? Theme.primary : Theme.label)
           .frame(maxWidth: .infinity, alignment: .leading)
         CheckMark().fill(Theme.fill)
           .frame(width: metrics.checkbox_size, height: metrics.checkbox_size)
@@ -551,11 +570,12 @@ private struct MenuRowAccessibility: ViewModifier {
       content.accessibilityLabel("Back").accessibilityHint("Leaves \(group)")
     case .group(let name, let count, let selected):
       content.accessibilityLabel(name)
-        .accessibilityValue(selected?.title ?? "")
+        .accessibilityValue(selected.map { $0.accessibilityName ?? $0.title } ?? "")
         .accessibilityHint("Shows \(count) \(count == 1 ? "option" : "options")")
         .accessibilityAddTraits(selected == nil ? [] : .isSelected)
     case .option(let option):
-      content.accessibilityAddTraits(option.id == selection ? .isSelected : [])
+      content.accessibilityLabel(option.accessibilityName ?? option.title)
+        .accessibilityAddTraits(option.id == selection ? .isSelected : [])
     }
   }
 }

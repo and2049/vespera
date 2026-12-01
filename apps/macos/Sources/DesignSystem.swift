@@ -22,40 +22,92 @@ extension Color {
 
 extension NSColor {
   convenience init(_ gray: vs_ui_gray) { self.init(white: gray.white, alpha: gray.alpha) }
+
+  /// A palette role resolved against the appearance it is drawn in. Components are sRGB, as
+  /// SwiftUI's `Color(white:opacity:)` uses, so dark-appearance output is unchanged.
+  convenience init(role: @escaping @Sendable (vs_ui_palette) -> vs_ui_gray) {
+    self.init(name: nil) { appearance in
+      let gray = role(WindowAppearance(appearance).palette)
+      return NSColor(srgbRed: gray.white, green: gray.white, blue: gray.white, alpha: gray.alpha)
+    }
+  }
+
+  convenience init(role: @escaping @Sendable (vs_ui_palette) -> vs_ui_rgb) {
+    self.init(name: nil) { appearance in
+      let rgb = role(WindowAppearance(appearance).palette)
+      return NSColor(srgbRed: rgb.red, green: rgb.green, blue: rgb.blue, alpha: 1)
+    }
+  }
 }
 
+/// The window's colour scheme, one for the whole window: `dark` is the default look, `light`
+/// puts dark controls and text on a bright backdrop.
+enum WindowAppearance: String, Sendable, Equatable {
+  case dark
+  case light
+
+  init(_ appearance: NSAppearance) {
+    self = appearance.bestMatch(from: [.darkAqua, .aqua]) == .aqua ? .light : .dark
+  }
+
+  var token: vs_ui_appearance { self == .light ? VS_UI_APPEARANCE_LIGHT : VS_UI_APPEARANCE_DARK }
+  var palette: vs_ui_palette { vs_ui_palette_for(token) }
+  var colorScheme: ColorScheme { self == .light ? .light : .dark }
+  var nsAppearance: NSAppearance {
+    NSAppearance(named: self == .light ? .aqua : .darkAqua) ?? NSAppearance.currentDrawing()
+  }
+}
+
+extension Image.TemplateRenderingMode {
+  /// Monochrome host and module icons keep their drawn colour in the dark appearance and become
+  /// templates, for tinting with the primary text colour, in the light one.
+  static func icon(_ colorScheme: ColorScheme) -> Self {
+    colorScheme == .light ? .template : .original
+  }
+}
+
+private func role(_ role: @escaping @Sendable (vs_ui_palette) -> vs_ui_gray) -> Color {
+  Color(nsColor: NSColor(role: role))
+}
+
+private func role(_ role: @escaping @Sendable (vs_ui_palette) -> vs_ui_rgb) -> Color {
+  Color(nsColor: NSColor(role: role))
+}
+
+/// Token colours, resolved against the appearance of the view drawing them.
 enum Theme {
-  static let window = Color(VS_UI_SURFACE_WINDOW)
-  static let panel = Color(VS_UI_SURFACE_PANEL)
-  static let header = Color(VS_UI_SURFACE_HEADER)
-  static let inset = Color(VS_UI_SURFACE_INSET)
-  static let insetHover = Color(VS_UI_SURFACE_INSET_HOVER)
-  static let highlight = Color(VS_UI_SURFACE_HIGHLIGHT)
-  static let control = Color(VS_UI_SURFACE_CONTROL)
-  static let placeholder = Color(VS_UI_SURFACE_PLACEHOLDER)
-  static let track = Color(VS_UI_SURFACE_TRACK)
-  static let raised = Color(VS_UI_SURFACE_RAISED)
-  static let hoverWash = Color(VS_UI_HOVER_WASH)
-  static let separator = Color(VS_UI_SEPARATOR)
-  static let dialTrack = Color(VS_UI_DIAL_TRACK)
-  static let dialFace = Color(VS_UI_DIAL_FACE)
-  static let meterTrack = Color(VS_UI_METER_TRACK)
-  static let meterLevel = Color(VS_UI_METER_LEVEL)
-  static let borderSubtle = Color(VS_UI_BORDER_SUBTLE)
-  static let muted = Color(VS_UI_TEXT_MUTED)
-  static let border = Color(VS_UI_BORDER)
-  static let borderHover = Color(VS_UI_BORDER_HOVER)
-  static let divider = Color(VS_UI_DIVIDER)
-  static let focus = Color(VS_UI_FOCUS)
-  static let scrim = Color(VS_UI_SCRIM)
-  static let primary = Color(VS_UI_TEXT_PRIMARY)
-  static let label = Color(VS_UI_TEXT_LABEL)
-  static let secondary = Color(VS_UI_TEXT_SECONDARY)
-  static let onFill = Color(VS_UI_TEXT_ON_FILL)
-  static let fill = Color(VS_UI_FILL_STRONG)
-  static let offBorder = Color(VS_UI_FILL_OFF_BORDER)
-  static let warning = Color(VS_UI_STATUS_WARNING)
-  static let clip = Color(VS_UI_STATUS_CLIP)
+  static let window = role { $0.surface_window }
+  static let panel = role { $0.surface_panel }
+  static let header = role { $0.surface_header }
+  static let inset = role { $0.surface_inset }
+  static let insetHover = role { $0.surface_inset_hover }
+  static let highlight = role { $0.surface_highlight }
+  static let control = role { $0.surface_control }
+  static let placeholder = role { $0.surface_placeholder }
+  static let track = role { $0.surface_track }
+  static let raised = role { $0.surface_raised }
+  static let hoverWash = role { $0.hover_wash }
+  static let separator = role { $0.separator }
+  static let dialTrack = role { $0.dial_track }
+  static let dialFace = role { $0.dial_face }
+  static let meterTrack = role { $0.meter_track }
+  static let meterLevel = role { $0.meter_level }
+  static let borderSubtle = role { $0.border_subtle }
+  static let muted = role { $0.text_muted }
+  static let border = role { $0.border }
+  static let borderHover = role { $0.border_hover }
+  static let divider = role { $0.divider }
+  static let focus = role { $0.focus }
+  static let scrim = role { $0.scrim }
+  static let bottomScrim = role { $0.scrim_bottom }
+  static let primary = role { $0.text_primary }
+  static let label = role { $0.text_label }
+  static let secondary = role { $0.text_secondary }
+  static let onFill = role { $0.text_on_fill }
+  static let fill = role { $0.fill_strong }
+  static let offBorder = role { $0.fill_off_border }
+  static let warning = role { $0.status_warning }
+  static let clip = role { $0.status_clip }
 
   static let disabledOpacity = VS_UI_OPACITY_DISABLED
   static let pressedOpacity = VS_UI_OPACITY_PRESSED

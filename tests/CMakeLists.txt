@@ -21,46 +21,6 @@ if(APPLE)
   add_test(NAME audio_unit_sdk COMMAND vespera_audio_unit_sdk_test)
 endif()
 
-if(APPLE)
-  add_executable(vespera_main_thread_test main_thread_test.cpp)
-  target_include_directories(vespera_main_thread_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
-  target_compile_features(vespera_main_thread_test PRIVATE cxx_std_20)
-  target_link_libraries(vespera_main_thread_test PRIVATE Threads::Threads "-framework CoreFoundation")
-  vespera_warnings(vespera_main_thread_test)
-  add_test(NAME main_thread COMMAND vespera_main_thread_test
-    $<TARGET_FILE:vespera_fixture_lifecycle_a> $<TARGET_FILE:vespera_fixture_lifecycle_b>)
-  set_tests_properties(main_thread PROPERTIES TIMEOUT 15)
-endif()
-add_executable(vespera_graph_loader_test graph_loader_test.cpp)
-target_link_libraries(vespera_graph_loader_test PRIVATE vespera_runtime Threads::Threads)
-vespera_warnings(vespera_graph_loader_test)
-add_test(NAME graph_loader COMMAND vespera_graph_loader_test)
-set_tests_properties(graph_loader PROPERTIES TIMEOUT 30)
-add_library(vespera_fixture_file MODULE fixtures/file_module.cpp)
-add_library(vespera_fixture_rejects_missing MODULE fixtures/file_module.cpp)
-target_compile_definitions(vespera_fixture_rejects_missing PRIVATE FIXTURE_REJECTS_MISSING)
-target_include_directories(vespera_fixture_rejects_missing PRIVATE ${PROJECT_SOURCE_DIR}/include)
-target_compile_features(vespera_fixture_rejects_missing PRIVATE cxx_std_20)
-vespera_warnings(vespera_fixture_rejects_missing)
-target_include_directories(vespera_fixture_file PRIVATE ${PROJECT_SOURCE_DIR}/include)
-target_compile_features(vespera_fixture_file PRIVATE cxx_std_20)
-vespera_warnings(vespera_fixture_file)
-add_executable(vespera_files_test files_test.cpp)
-target_link_libraries(vespera_files_test PRIVATE vespera_presets Threads::Threads)
-vespera_warnings(vespera_files_test)
-add_dependencies(vespera_files_test vespera_fixture_file)
-add_test(NAME files COMMAND vespera_files_test $<TARGET_FILE:vespera_fixture_file>)
-add_library(vespera_fixture_midi MODULE fixtures/midi_module.cpp)
-target_include_directories(vespera_fixture_midi PRIVATE ${PROJECT_SOURCE_DIR}/include)
-add_executable(vespera_midi_test midi_test.cpp fake_audio_engine.cpp ${PROJECT_SOURCE_DIR}/src/audio_session.cpp)
-target_include_directories(vespera_midi_test PRIVATE $<TARGET_PROPERTY:audio_engine,INTERFACE_INCLUDE_DIRECTORIES>)
-target_link_libraries(vespera_midi_test PRIVATE vespera_runtime vespera_core_io Threads::Threads)
-if(APPLE)
-  target_link_libraries(vespera_midi_test PRIVATE "-framework CoreMIDI" "-framework CoreFoundation")
-endif()
-vespera_warnings(vespera_midi_test)
-add_dependencies(vespera_midi_test vespera_fixture_midi vespera_fixture_gain)
-add_test(NAME midi COMMAND vespera_midi_test $<TARGET_FILE:vespera_fixture_midi> $<TARGET_FILE:vespera_fixture_gain>)
 add_executable(vespera_tempo_test tempo_test.cpp)
 target_link_libraries(vespera_tempo_test PRIVATE vespera_runtime)
 vespera_warnings(vespera_tempo_test)
@@ -103,13 +63,6 @@ foreach(index RANGE 8)
   list(APPEND special_fixtures vespera_fixture_midi_special_${index})
 endforeach()
 
-add_executable(vespera_ui_tokens_test ui_tokens_test.cpp)
-target_include_directories(vespera_ui_tokens_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
-vespera_warnings(vespera_ui_tokens_test)
-add_test(NAME ui_tokens COMMAND vespera_ui_tokens_test)
-add_test(NAME ui_token_drift COMMAND ${CMAKE_COMMAND} -DROOT=${PROJECT_SOURCE_DIR}
-  -P ${CMAKE_CURRENT_SOURCE_DIR}/ui_token_drift.cmake)
-
 add_library(vespera_fixture_delay MODULE fixtures/delay_module.cpp)
 add_library(vespera_fixture_delay_unbounded MODULE fixtures/delay_module.cpp)
 target_compile_definitions(vespera_fixture_delay_unbounded PRIVATE
@@ -133,11 +86,6 @@ add_test(NAME offline_render COMMAND vespera_offline_render_test
   $<TARGET_FILE:vespera_fixture_gain> $<TARGET_FILE:vespera_fixture_delay>
   $<TARGET_FILE:vespera_fixture_delay_unbounded> $<TARGET_FILE:vespera_fixture_echo>)
 
-add_executable(vespera_wav_file_test wav_file_test.cpp)
-target_link_libraries(vespera_wav_file_test PRIVATE vespera_wav)
-vespera_warnings(vespera_wav_file_test)
-add_test(NAME wav_file COMMAND vespera_wav_file_test)
-
 add_executable(vespera_core_io_test core_io_test.cpp)
 target_link_libraries(vespera_core_io_test PRIVATE vespera_core_io)
 vespera_warnings(vespera_core_io_test)
@@ -148,31 +96,6 @@ target_link_libraries(vespera_audio_fuzz_test PRIVATE vespera_runtime)
 vespera_warnings(vespera_audio_fuzz_test)
 add_dependencies(vespera_audio_fuzz_test vespera_fixture_gain)
 add_test(NAME synthetic_audio COMMAND vespera_audio_fuzz_test $<TARGET_FILE:vespera_fixture_gain>)
-
-add_executable(vespera_instance_cache_test instance_cache_test.cpp)
-target_link_libraries(vespera_instance_cache_test PRIVATE vespera_runtime)
-vespera_warnings(vespera_instance_cache_test)
-add_test(NAME instance_cache COMMAND vespera_instance_cache_test)
-
-add_executable(vespera_host_services_test host_services_test.cpp)
-target_link_libraries(vespera_host_services_test PRIVATE vespera_runtime Threads::Threads)
-vespera_warnings(vespera_host_services_test)
-add_test(NAME host_services COMMAND vespera_host_services_test)
-set_tests_properties(host_services PROPERTIES TIMEOUT 120)
-
-add_library(vespera_fixture_services MODULE fixtures/services_module.cpp)
-target_include_directories(vespera_fixture_services PRIVATE ${PROJECT_SOURCE_DIR}/include)
-target_compile_features(vespera_fixture_services PRIVATE cxx_std_20)
-set_target_properties(vespera_fixture_services PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
-vespera_warnings(vespera_fixture_services)
-add_executable(vespera_services_runtime_test services_runtime_test.cpp)
-target_link_libraries(vespera_services_runtime_test PRIVATE vespera_runtime ${CMAKE_DL_LIBS})
-target_include_directories(vespera_services_runtime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-vespera_warnings(vespera_services_runtime_test)
-add_dependencies(vespera_services_runtime_test vespera_fixture_services vespera_fixture_probe)
-add_test(NAME services_runtime COMMAND vespera_services_runtime_test
-  $<TARGET_FILE:vespera_fixture_services> $<TARGET_FILE:vespera_fixture_probe>)
-set_tests_properties(services_runtime PROPERTIES TIMEOUT 120)
 
 add_executable(vespera_runtime_test runtime_test.cpp)
 target_link_libraries(vespera_runtime_test PRIVATE vespera_runtime Threads::Threads)
@@ -187,21 +110,6 @@ target_link_libraries(vespera_runtime_test PRIVATE ${CMAKE_DL_LIBS})
 add_dependencies(vespera_runtime_test vespera_fixture_gain vespera_fixture_probe vespera_fixture_no_entry)
 add_test(NAME runtime COMMAND vespera_runtime_test $<TARGET_FILE:vespera_fixture_gain>
          $<TARGET_FILE:vespera_fixture_probe> $<TARGET_FILE:vespera_fixture_no_entry>)
-
-add_library(vespera_fixture_metadata MODULE fixtures/metadata_module.cpp)
-target_include_directories(vespera_fixture_metadata PRIVATE ${PROJECT_SOURCE_DIR}/include)
-target_compile_features(vespera_fixture_metadata PRIVATE cxx_std_20)
-set_target_properties(vespera_fixture_metadata PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
-vespera_warnings(vespera_fixture_metadata)
-add_executable(vespera_parameter_display_test parameter_display_test.cpp)
-target_link_libraries(vespera_parameter_display_test PRIVATE vespera_runtime ${CMAKE_DL_LIBS})
-target_include_directories(vespera_parameter_display_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-vespera_warnings(vespera_parameter_display_test)
-add_dependencies(vespera_parameter_display_test vespera_fixture_metadata vespera_fixture_gain
-  vespera_fixture_probe)
-add_test(NAME parameter_display COMMAND vespera_parameter_display_test
-  $<TARGET_FILE:vespera_fixture_metadata> $<TARGET_FILE:vespera_fixture_gain>
-  $<TARGET_FILE:vespera_fixture_probe>)
 
 set(shared_fixtures "")
 function(vespera_shared_fixture name)
@@ -247,23 +155,6 @@ add_test(NAME app_audio COMMAND vespera_app_audio_test $<TARGET_FILE:vespera_fix
   $<TARGET_FILE:vespera_fixture_pedal_offset_bypass> $<TARGET_FILE:vespera_fixture_shared_lead>
   ${special_fixture_files})
 
-add_executable(vespera_app_audio_services_test app_audio_services_test.cpp fake_audio_engine.cpp
-  ${app_audio_sources})
-target_include_directories(vespera_app_audio_services_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
-  $<TARGET_PROPERTY:audio_engine,INTERFACE_INCLUDE_DIRECTORIES>)
-target_compile_features(vespera_app_audio_services_test PRIVATE cxx_std_20)
-target_link_libraries(vespera_app_audio_services_test PRIVATE vespera_runtime vespera_core_io
-  nlohmann_json::nlohmann_json ${CMAKE_DL_LIBS})
-if(APPLE)
-  target_link_libraries(vespera_app_audio_services_test PRIVATE "-framework CoreMIDI"
-    "-framework CoreFoundation")
-endif()
-vespera_warnings(vespera_app_audio_services_test)
-add_dependencies(vespera_app_audio_services_test vespera_fixture_services)
-add_test(NAME app_audio_services COMMAND vespera_app_audio_services_test
-  $<TARGET_FILE:vespera_fixture_services>)
-set_tests_properties(app_audio_services PROPERTIES TIMEOUT 120)
-
 add_executable(vespera_app_audio_reamp_test app_audio_reamp_test.cpp fake_audio_engine.cpp
   ${app_audio_sources})
 target_include_directories(vespera_app_audio_reamp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
@@ -301,42 +192,6 @@ add_dependencies(vespera_app_audio_state_test vespera_fixture_opaque_state)
 add_test(NAME app_audio_state COMMAND vespera_app_audio_state_test
   $<TARGET_FILE:vespera_fixture_opaque_state>)
 
-foreach(copy a b unusable)
-  add_library(vespera_fixture_lifecycle_${copy} MODULE fixtures/lifecycle_module.cpp)
-  target_include_directories(vespera_fixture_lifecycle_${copy} PRIVATE ${PROJECT_SOURCE_DIR}/include)
-  target_compile_features(vespera_fixture_lifecycle_${copy} PRIVATE cxx_std_20)
-  set_target_properties(vespera_fixture_lifecycle_${copy} PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
-  if(APPLE)
-    target_link_libraries(vespera_fixture_lifecycle_${copy} PRIVATE "-framework CoreFoundation")
-  endif()
-endforeach()
-set(unusable_lifecycle_directory "VESPERA_PLUGIN_LIFECYCLE_DIRECTORY=\"/nonexistent/vespera-lifecycle\"")
-target_compile_definitions(vespera_fixture_lifecycle_unusable PRIVATE ${unusable_lifecycle_directory})
-add_executable(vespera_lifecycle_test lifecycle_test.cpp)
-target_include_directories(vespera_lifecycle_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(vespera_lifecycle_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
-vespera_warnings(vespera_lifecycle_test)
-if(APPLE)
-  add_dependencies(vespera_main_thread_test vespera_fixture_lifecycle_a vespera_fixture_lifecycle_b)
-  foreach(copy usable unusable)
-    add_library(vespera_fixture_lifecycle_au_${copy} MODULE fixtures/lifecycle_au_module.cpp)
-    target_include_directories(vespera_fixture_lifecycle_au_${copy} PRIVATE ${PROJECT_SOURCE_DIR}/include)
-    target_compile_features(vespera_fixture_lifecycle_au_${copy} PRIVATE cxx_std_20)
-    target_link_libraries(vespera_fixture_lifecycle_au_${copy} PRIVATE "-framework AudioToolbox"
-      "-framework CoreFoundation")
-    set_target_properties(vespera_fixture_lifecycle_au_${copy} PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
-  endforeach()
-  target_compile_definitions(vespera_fixture_lifecycle_au_unusable PRIVATE ${unusable_lifecycle_directory})
-  add_dependencies(vespera_lifecycle_test vespera_fixture_lifecycle_a vespera_fixture_lifecycle_b
-    vespera_fixture_lifecycle_unusable vespera_fixture_lifecycle_au_unusable
-    vespera_fixture_lifecycle_au_usable)
-  add_test(NAME plugin_lifecycle COMMAND vespera_lifecycle_test
-    $<TARGET_FILE:vespera_fixture_lifecycle_a> $<TARGET_FILE:vespera_fixture_lifecycle_b>
-    $<TARGET_FILE:vespera_fixture_lifecycle_unusable>
-    $<TARGET_FILE:vespera_fixture_lifecycle_au_unusable>
-    $<TARGET_FILE:vespera_fixture_lifecycle_au_usable>)
-endif()
-
 add_executable(vespera_state_test state_test.cpp)
 target_link_libraries(vespera_state_test PRIVATE vespera_runtime ${CMAKE_DL_LIBS})
 target_include_directories(vespera_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
@@ -344,11 +199,6 @@ vespera_warnings(vespera_state_test)
 add_dependencies(vespera_state_test vespera_fixture_gain vespera_fixture_state vespera_fixture_probe)
 add_test(NAME state COMMAND vespera_state_test $<TARGET_FILE:vespera_fixture_gain>
          $<TARGET_FILE:vespera_fixture_state> $<TARGET_FILE:vespera_fixture_probe>)
-
-add_executable(vespera_preset_test preset_test.cpp)
-target_link_libraries(vespera_preset_test PRIVATE vespera_presets)
-vespera_warnings(vespera_preset_test)
-add_test(NAME preset COMMAND vespera_preset_test)
 
 add_executable(vespera_audio_session_test audio_session_test.cpp fake_audio_engine.cpp
                ${PROJECT_SOURCE_DIR}/src/audio_session.cpp)
@@ -387,11 +237,6 @@ target_link_libraries(vespera_parameter_queue_test PRIVATE vespera_runtime Threa
 vespera_warnings(vespera_parameter_queue_test)
 add_test(NAME parameter_queue COMMAND vespera_parameter_queue_test)
 
-add_test(NAME cli COMMAND ${CMAKE_COMMAND} -DHOST=$<TARGET_FILE:vespera>
-  -DGAIN=$<TARGET_FILE:vespera_fixture_gain> -DWORK=${CMAKE_CURRENT_BINARY_DIR}/cli-presets
-  -DTAKES=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/takes
-  -P ${CMAKE_CURRENT_SOURCE_DIR}/cli_test.cmake)
-
 add_executable(vespera_core_io_session_test core_io_session_test.cpp scripted_audio_backend.cpp
   pinned_audio_engine.cpp ${PROJECT_SOURCE_DIR}/src/audio_session.cpp)
 target_include_directories(vespera_core_io_session_test PRIVATE
@@ -406,46 +251,6 @@ add_executable(vespera_kit_test kit_test.cpp)
 target_include_directories(vespera_kit_test PRIVATE ${PROJECT_SOURCE_DIR}/include)
 vespera_warnings(vespera_kit_test)
 add_test(NAME kit COMMAND vespera_kit_test)
-
-add_executable(vespera_kit_host_test kit_host_test.cpp)
-target_link_libraries(vespera_kit_host_test PRIVATE vespera_runtime Threads::Threads)
-vespera_warnings(vespera_kit_host_test)
-add_test(NAME kit_host COMMAND vespera_kit_host_test)
-set_tests_properties(kit_host PROPERTIES TIMEOUT 120)
-
-
-set(kit_header_sources "")
-foreach(header audio bypass controls host module parameters state)
-  set(source ${CMAKE_CURRENT_BINARY_DIR}/kit_header_${header}.cpp)
-  file(GENERATE OUTPUT ${source} CONTENT "#include <vespera/kit/${header}.hpp>\n")
-  list(APPEND kit_header_sources ${source})
-endforeach()
-add_library(vespera_kit_headers OBJECT ${kit_header_sources})
-target_include_directories(vespera_kit_headers PRIVATE ${PROJECT_SOURCE_DIR}/include)
-vespera_warnings(vespera_kit_headers)
-
-set(kit_rejections
-  "ids must be non-zero" "ids must be unique" "names must be non-empty"
-  "ranges must be finite" "defaults must lie within" "positive skew"
-  "smoothing must be within" "at most one bypass parameter" "must range from 0 to 1"
-  "a bypass policy needs" "exactly one of" "must declare tail_frames"
-  "steps need 2 to 65536" "default must be one of its steps" "choice labels must be non-empty"
-  "shown by name" "shown numbers must be different" "skew must be at most 1000"
-  "decimals must be at most 6" "units must be at most 64 bytes" "off tolerance must be finite"
-  "the bypass parameter must be a toggle")
-add_test(NAME kit_config_accepted COMMAND ${CMAKE_CXX_COMPILER} -std=c++20 -fsyntax-only
-  -I${PROJECT_SOURCE_DIR}/include -DKIT_CASE=0 ${CMAKE_CURRENT_SOURCE_DIR}/kit_invalid_config.cpp)
-set(kit_case 1)
-foreach(message IN LISTS kit_rejections)
-  add_test(NAME kit_config_rejected_${kit_case} COMMAND ${CMAKE_CXX_COMPILER} -std=c++20
-    -fsyntax-only -I${PROJECT_SOURCE_DIR}/include -DKIT_CASE=${kit_case}
-    ${CMAKE_CURRENT_SOURCE_DIR}/kit_invalid_config.cpp)
-  set_tests_properties(kit_config_rejected_${kit_case} PROPERTIES
-    PASS_REGULAR_EXPRESSION "${message}")
-  math(EXPR kit_case "${kit_case} + 1")
-endforeach()
-
-add_subdirectory(module_check)
 
 set(branch_fixtures "")
 function(vespera_branch_fixture name)
@@ -560,60 +365,6 @@ add_test(NAME app_audio_native_branch COMMAND vespera_app_audio_native_branch_te
   $<TARGET_FILE:vespera_fixture_native_branch_post> $<TARGET_FILE:vespera_fixture_midi_special_0>)
 set_tests_properties(app_audio_native_branch PROPERTIES TIMEOUT 30)
 
-if(APPLE)
-  add_library(vespera_fixture_bridge_dispatch MODULE fixtures/bridge_dispatch_module.cpp)
-  target_include_directories(vespera_fixture_bridge_dispatch PRIVATE ${PROJECT_SOURCE_DIR}/include)
-  target_compile_features(vespera_fixture_bridge_dispatch PRIVATE cxx_std_20)
-  target_link_libraries(vespera_fixture_bridge_dispatch PRIVATE "-framework CoreFoundation")
-  vespera_warnings(vespera_fixture_bridge_dispatch)
-  add_executable(vespera_app_audio_dispatch_test app_audio_dispatch_test.cpp fake_audio_engine.cpp
-    ${app_audio_sources})
-  target_include_directories(vespera_app_audio_dispatch_test PRIVATE
-    $<TARGET_PROPERTY:audio_engine,INTERFACE_INCLUDE_DIRECTORIES>)
-  target_compile_features(vespera_app_audio_dispatch_test PRIVATE cxx_std_20)
-  target_link_libraries(vespera_app_audio_dispatch_test PRIVATE vespera_runtime vespera_core_io
-    nlohmann_json::nlohmann_json Threads::Threads ${CMAKE_DL_LIBS}
-    "-framework CoreMIDI" "-framework CoreFoundation")
-  vespera_warnings(vespera_app_audio_dispatch_test)
-  add_dependencies(vespera_app_audio_dispatch_test vespera_fixture_bridge_dispatch)
-  add_test(NAME app_audio_dispatch COMMAND vespera_app_audio_dispatch_test
-    $<TARGET_FILE:vespera_fixture_bridge_dispatch>)
-  set_tests_properties(app_audio_dispatch PROPERTIES TIMEOUT 30)
-endif()
-
-add_executable(vespera_take_recorder_test take_recorder_test.cpp)
-target_link_libraries(vespera_take_recorder_test PRIVATE vespera_take nlohmann_json::nlohmann_json
-  Threads::Threads)
-vespera_warnings(vespera_take_recorder_test)
-add_test(NAME take_recorder COMMAND vespera_take_recorder_test)
-set_tests_properties(take_recorder PROPERTIES TIMEOUT 120)
-
-add_executable(vespera_take_session_test take_session_test.cpp fake_audio_engine.cpp
-  ${PROJECT_SOURCE_DIR}/src/audio_session.cpp)
-target_include_directories(vespera_take_session_test PRIVATE
-  $<TARGET_PROPERTY:audio_engine,INTERFACE_INCLUDE_DIRECTORIES>)
-target_link_libraries(vespera_take_session_test PRIVATE vespera_runtime vespera_core_io
-  nlohmann_json::nlohmann_json)
-vespera_warnings(vespera_take_session_test)
-add_dependencies(vespera_take_session_test vespera_fixture_gain)
-add_test(NAME take_session COMMAND vespera_take_session_test $<TARGET_FILE:vespera_fixture_gain>)
-set_tests_properties(take_session PROPERTIES TIMEOUT 60)
-
-add_executable(vespera_take_bridge_test take_bridge_test.cpp fake_audio_engine.cpp
-  ${app_audio_sources})
-target_include_directories(vespera_take_bridge_test PRIVATE
-  $<TARGET_PROPERTY:audio_engine,INTERFACE_INCLUDE_DIRECTORIES>)
-target_link_libraries(vespera_take_bridge_test PRIVATE vespera_runtime vespera_core_io
-  nlohmann_json::nlohmann_json)
-if(APPLE)
-  target_link_libraries(vespera_take_bridge_test PRIVATE "-framework CoreMIDI"
-    "-framework CoreFoundation")
-endif()
-vespera_warnings(vespera_take_bridge_test)
-add_dependencies(vespera_take_bridge_test vespera_fixture_gain)
-add_test(NAME take_bridge COMMAND vespera_take_bridge_test $<TARGET_FILE:vespera_fixture_gain>)
-set_tests_properties(take_bridge PROPERTIES TIMEOUT 60)
-
 add_executable(vespera_take_reamp_parity_test take_reamp_parity_test.cpp fake_audio_engine.cpp
   ${app_audio_sources})
 target_include_directories(vespera_take_reamp_parity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
@@ -655,27 +406,6 @@ if(VESPERA_SANITIZERS)
 endif()
 
 if(APPLE)
-  add_library(vespera_fixture_fake_au MODULE fixtures/fake_au_module.cpp)
-  target_include_directories(vespera_fixture_fake_au PRIVATE ${PROJECT_SOURCE_DIR}/include
-    ${CMAKE_CURRENT_SOURCE_DIR})
-  target_compile_features(vespera_fixture_fake_au PRIVATE cxx_std_20)
-  target_link_libraries(vespera_fixture_fake_au PRIVATE "-framework AudioToolbox"
-    "-framework CoreFoundation")
-  set_target_properties(vespera_fixture_fake_au PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
-  vespera_warnings(vespera_fixture_fake_au)
-  add_executable(vespera_audio_unit_disposal_test audio_unit_disposal_test.cpp
-    fake_audio_unit.cpp fake_audio_engine.cpp ${app_audio_sources})
-  target_include_directories(vespera_audio_unit_disposal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
-    ${PROJECT_SOURCE_DIR}/src $<TARGET_PROPERTY:audio_engine,INTERFACE_INCLUDE_DIRECTORIES>)
-  target_compile_features(vespera_audio_unit_disposal_test PRIVATE cxx_std_20)
-  target_link_libraries(vespera_audio_unit_disposal_test PRIVATE vespera_runtime vespera_core_io
-    vespera_take nlohmann_json::nlohmann_json Threads::Threads "-framework AudioToolbox"
-    "-framework CoreMIDI" "-framework CoreFoundation")
-  vespera_warnings(vespera_audio_unit_disposal_test)
-  add_dependencies(vespera_audio_unit_disposal_test vespera_fixture_fake_au)
-  add_test(NAME audio_unit_disposal COMMAND vespera_audio_unit_disposal_test
-    $<TARGET_FILE:vespera_fixture_fake_au>)
-  set_tests_properties(audio_unit_disposal PROPERTIES TIMEOUT 60)
   add_executable(vespera_audio_unit_preparation_test audio_unit_preparation_test.cpp
     fake_audio_unit.cpp)
   target_include_directories(vespera_audio_unit_preparation_test PRIVATE

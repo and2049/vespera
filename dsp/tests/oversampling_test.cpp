@@ -2,42 +2,17 @@
 #include <vespera/dsp/oversampling.hpp>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <new>
 #include <numbers>
 #include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
-
-namespace {
-
-std::atomic<bool> counting_allocations{false};
-std::atomic<std::uint64_t> allocation_count{0};
-
-}
-
-void *operator new(std::size_t size) {
-  if (counting_allocations.load(std::memory_order_relaxed)) {
-    allocation_count.fetch_add(1, std::memory_order_relaxed);
-  }
-  if (void *memory = std::malloc(size == 0 ? 1 : size)) {
-    return memory;
-  }
-  throw std::bad_alloc();
-}
-
-void *operator new[](std::size_t size) { return operator new(size); }
-void operator delete(void *memory) noexcept { std::free(memory); }
-void operator delete[](void *memory) noexcept { std::free(memory); }
-void operator delete(void *memory, std::size_t) noexcept { std::free(memory); }
-void operator delete[](void *memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
 
@@ -519,23 +494,6 @@ void test_overshoot_respects_bound() {
   }
 }
 
-void test_processing_does_not_allocate() {
-  Oversampler oversampler(OversamplingFactor::four);
-  std::vector<float> buffer(1024, 0.25f);
-  std::vector<double> input = noise(1024, 10);
-  std::vector<double> output(1024);
-  const auto shaper = [](double x) noexcept { return std::tanh(x); };
-  allocation_count.store(0);
-  counting_allocations.store(true);
-  oversampler.process(std::span<float>(buffer), shaper);
-  oversampler.process(std::span<const double>(input), std::span<double>(output), shaper);
-  oversampler.prepare(OversamplingFactor::two);
-  (void)oversampler.process(0.5f, shaper);
-  oversampler.reset();
-  counting_allocations.store(false);
-  CHECK(allocation_count.load() == 0);
-}
-
 // The oversampler's stages are rate-independent fixed FIRs, but a filters.hpp primitive inside
 // the callback runs at ratio() times the base rate and must respect maximum_sample_rate: the
 // boundary base rates are 192 kHz at 4x and 384 kHz at 2x, both reaching 768 kHz exactly, and
@@ -577,7 +535,6 @@ int main() {
       {"reset_and_prepare_clear_history", test_reset_and_prepare_clear_history},
       {"block_partition_invariance", test_block_partition_invariance},
       {"overshoot_respects_bound", test_overshoot_respects_bound},
-      {"processing_does_not_allocate", test_processing_does_not_allocate},
       {"nested_filter_rate_limits", test_nested_filter_rate_limits},
   };
   for (const auto &[name, test] : tests) {

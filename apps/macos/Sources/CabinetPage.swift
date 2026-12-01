@@ -60,9 +60,14 @@ struct CabinetPage: View {
         let scale = min(geometry.size.width / 1024, geometry.size.height / 610)
         ZStack(alignment: .top) {
           if let cabinet = catalog.activeCabinet {
-            ModulePanel(module: cabinet)
-              .id(cabinet.id)
-              .frame(width: 1024, height: 610)
+            if let panel = cabinet.cabinetPanel {
+              CabinetPanelView(module: cabinet, panel: panel, expanded: $expanded)
+                .id(cabinet.id)
+            } else {
+              ModulePanel(module: cabinet)
+                .id(cabinet.id)
+                .frame(width: 1024, height: 610)
+            }
           }
           if let amp = catalog.amp {
             let size = CabinetStackLayout.headSize(
@@ -82,9 +87,7 @@ struct CabinetPage: View {
         .frame(width: 1024 * scale, height: 610 * scale, alignment: .topLeading)
         .frame(width: geometry.size.width, height: geometry.size.height, alignment: .bottom)
       }
-      LinearGradient(colors: [.clear, .black.opacity(0.65)], startPoint: .top, endPoint: .bottom)
-        .frame(height: 100)
-        .allowsHitTesting(false)
+      BottomScrim()
       HStack(spacing: 12) {
         Button(action: catalog.toggleEnabled) {
           CarouselControlIcon(name: "power")

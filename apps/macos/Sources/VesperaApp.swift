@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import ModuleSDK
 import SwiftUI
 
@@ -81,11 +82,14 @@ struct ModuleTabButton: View {
   let selected: Bool
   let action: () -> Void
   @State private var hovered = false
+  @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
     Button(action: action) {
       Image(nsImage: tab.image)
+        .renderingMode(.icon(colorScheme))
         .resizable()
+        .foregroundStyle(Theme.primary)
         .frame(width: 40, height: 40)
         .opacity(hovered ? 1 : 0.85)
         .frame(width: 56, height: 56)
@@ -148,9 +152,10 @@ struct VesperaWindow: View {
   @ObservedObject private var amps: AmpCatalog
   @State private var selectedTab: ModuleTab = .amp
 
-  init(audio: AudioController, presets: PresetController) {
+  init(audio: AudioController, presets: PresetController, tab: ModuleTab = .amp) {
     self.audio = audio
     self.presets = presets
+    _selectedTab = State(initialValue: tab)
     self.cabinets = audio.cabinets
     self.amps = audio.amps
   }
@@ -175,7 +180,7 @@ struct VesperaWindow: View {
         .frame(width: geometry.size.width, height: geometry.size.height)
     }
     .background(WindowBackgroundView(image: amps.windowBackground))
-    .preferredColorScheme(.dark)
+    .preferredColorScheme(amps.appearance.colorScheme)
     .onChange(of: tabs) { _, tabs in
       if !tabs.contains(selectedTab) { selectedTab = .amp }
     }
@@ -265,6 +270,7 @@ struct VesperaWindow: View {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
   private var window: NSWindow?
+  private var appearanceUpdates: AnyCancellable?
   private let audio = AudioController()
   private lazy var presets = PresetController(
     audio: audio, store: PresetStore(directory: Self.presetDirectory), prompts: .standard)
@@ -297,9 +303,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
       defer: false
     )
     window.title = "vespera"
-    window.appearance = NSAppearance(named: .darkAqua)
-    window.backgroundColor = NSColor(VS_UI_SURFACE_WINDOW)
+    window.backgroundColor = NSColor(role: { $0.surface_window })
     presets.restore()
+    appearanceUpdates = audio.amps.$backdrop.map(\.appearance).removeDuplicates().sink {
+      [weak window] appearance in
+      MainActor.assumeIsolated { window?.appearance = appearance.nsAppearance }
+    }
     let content = NSHostingView(rootView: VesperaWindow(audio: audio, presets: presets))
     content.sizingOptions = []
     window.contentView = content

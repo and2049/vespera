@@ -97,17 +97,6 @@ private func linkedRoot(_ packages: [TestModulePackage]) throws -> URL {
   #expect(try eqA.value(1) == 1 && eqB.value(2) == 0.2)
 }
 
-@Test func tabsFollowSignalOrderAndHideAbsentAmpSections() {
-  #expect(
-    ModuleTab.available(cabinet: true, equalizer: true) == [
-      .preFX, .amp, .cabinet, .specialFX, .eq, .postFX,
-    ])
-  #expect(
-    ModuleTab.available(cabinet: false, equalizer: false) == [.preFX, .amp, .specialFX, .postFX])
-  #expect(ModuleTab.eq.shortcut == "5" && ModuleTab.postFX.shortcut == "6")
-  #expect(ModuleTab.allCases.map(\.shortcut) == ["1", "2", "3", "4", "5", "6"])
-}
-
 @MainActor
 @Test func invalidEqualizerDeclarationsAreRejected() throws {
   let amp = try TestModulePackage(

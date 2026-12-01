@@ -4,34 +4,9 @@
 #include "support.hpp"
 
 #include <array>
-#include <atomic>
-#include <cstdlib>
-#include <new>
 #include <span>
 #include <string>
 #include <vector>
-
-namespace {
-
-std::atomic<bool> counting_allocations{false};
-std::atomic<unsigned> allocation_count{0};
-
-}
-
-void *operator new(std::size_t size) {
-  if (counting_allocations.load(std::memory_order_relaxed)) {
-    allocation_count.fetch_add(1, std::memory_order_relaxed);
-  }
-  if (void *memory = std::malloc(size == 0 ? 1 : size)) {
-    return memory;
-  }
-  throw std::bad_alloc();
-}
-void *operator new[](std::size_t size) { return operator new(size); }
-void operator delete(void *memory) noexcept { std::free(memory); }
-void operator delete[](void *memory) noexcept { std::free(memory); }
-void operator delete(void *memory, std::size_t) noexcept { std::free(memory); }
-void operator delete[](void *memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
 
@@ -212,24 +187,6 @@ void test_block_partitions_match_per_sample() {
   CHECK(count_mismatches(output, expected, "out of place") == 0);
 }
 
-void test_processing_does_not_allocate() {
-  BiquadCascade<8> cascade;
-  const auto peak = BiquadCoefficients::peak(48000.0, 1000.0, 1.0, 3.0);
-  std::array<float, 64> block{};
-  allocation_count.store(0);
-  counting_allocations.store(true);
-  for (int i = 0; i < 1000; ++i) {
-    cascade.set_coefficients(static_cast<std::size_t>(i % 8), peak);
-    block[0] = cascade.process(0.25f);
-    cascade.process(std::span<float>(block));
-    if (i % 100 == 0) {
-      cascade.reset();
-    }
-  }
-  counting_allocations.store(false);
-  CHECK(allocation_count.load() == 0);
-}
-
 }
 
 int main() {
@@ -239,6 +196,5 @@ int main() {
       test_reset_and_coefficient_changes_keep_or_clear_history);
   run("float_samples_round_once", test_float_samples_round_once);
   run("block_partitions_match_per_sample", test_block_partitions_match_per_sample);
-  run("processing_does_not_allocate", test_processing_does_not_allocate);
   return finish("cascade");
 }

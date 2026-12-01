@@ -10,8 +10,6 @@ final class TestModulePackage {
     /// Gain (parameter 2) shown as signed decibels over -12 to 12, a labelled Mode (3: Clean,
     /// Crunch, Lead) and a stepped Voices (4: 1 to 8).
     case described = 1
-    /// The described metadata with an element size too small to hold an entry.
-    case malformed = 2
   }
 
   let directory: URL
@@ -28,17 +26,12 @@ final class TestModulePackage {
   }
 
   /// `bypass` is the parameter the module declares as its bypass, or nil for none, whatever the
-  /// name of parameter 1 ("Enabled"); `firstUnit` is that parameter's unit. A `parent` directory
-  /// holds several packages for one discovery scan.
-  /// `opaqueState` builds the opaque-state fixture instead, whose saved state holds settings
-  /// that are not parameters.
+  /// name of parameter 1 ("Enabled"). A `parent` directory holds several packages for one
+  /// discovery scan.
   init(
     category: String, id: String = "org.example.test-amp", equalizer: String? = nil,
-    bypass: UInt32? = 1, firstUnit: String = "bool", family: String? = nil,
-    presentation: ModuleManifest.Presentation? = nil, boardWidth: Double? = nil,
-    parent: URL? = nil,
-    opaqueState: Bool = false, cabinet: ModuleManifest.CabinetSupport? = nil,
-    metadata: Metadata = .none, services: Int = 0, files: Bool = false
+    bypass: UInt32? = 1, boardWidth: Double? = nil, parent: URL? = nil,
+    metadata: Metadata = .none
   ) throws {
     directory =
       (parent?.appendingPathComponent(ModuleDiscovery.categoryFolders[category] ?? category)
@@ -48,10 +41,7 @@ final class TestModulePackage {
       schemaVersion: 1, id: id, category: category,
       binary: "custom.so", icon: "custom.svg", resources: ".")
     manifest.eq = equalizer.map { .init(id: $0, binary: "eq.so") }
-    manifest.presentation = presentation
     manifest.boardWidth = boardWidth
-    manifest.pluginFamily = family
-    manifest.cabinet = cabinet
     self.manifest = manifest
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     do {
@@ -62,16 +52,10 @@ final class TestModulePackage {
       compiler.arguments =
         [
           "clang++", "-std=c++20", "-dynamiclib", "-I", root.appendingPathComponent("include").path,
-          "-DEXTERNAL_MODULE_ID=\"\(id)\"", "-DOPAQUE_MODULE_ID=\"\(id)\"",
-          "-DEXTERNAL_FIRST_UNIT=\"\(firstUnit)\"", "-DEXTERNAL_SERVICES=\(services)",
-          "-DEXTERNAL_FILES=\(files ? 1 : 0)",
+          "-DEXTERNAL_MODULE_ID=\"\(id)\"",
         ] + (bypass.map { ["-DEXTERNAL_BYPASS_PARAMETER=\($0)"] } ?? [])
         + (metadata == .none ? [] : ["-DEXTERNAL_METADATA=\(metadata.rawValue)"]) + [
-          root.appendingPathComponent(
-            opaqueState
-              ? "tests/fixtures/opaque_state_module.cpp"
-              : "apps/macos/Tests/Fixtures/external_dsp.cpp"
-          ).path,
+          root.appendingPathComponent("apps/macos/Tests/Fixtures/external_dsp.cpp").path,
           "-o", directory.appendingPathComponent("custom.so").path,
         ]
       if category == "amp" {
@@ -110,6 +94,15 @@ final class TestModulePackage {
   }
 
   deinit { try? FileManager.default.removeItem(at: directory) }
+}
+
+/// Defaults kept in memory, so tests never persist settings anywhere.
+final class MemoryDefaults: UserDefaults, @unchecked Sendable {
+  private var values: [String: Any] = [:]
+  override func object(forKey key: String) -> Any? { values[key] }
+  override func data(forKey key: String) -> Data? { values[key] as? Data }
+  override func set(_ value: Any?, forKey key: String) { values[key] = value }
+  override func removeObject(forKey key: String) { values[key] = nil }
 }
 
 extension PedalEditorLayout {

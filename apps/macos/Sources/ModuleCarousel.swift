@@ -4,6 +4,7 @@ import SwiftUI
 struct CarouselControlIcon: View {
   static let hitSize: CGFloat = 48
   let name: String
+  @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
     #if SWIFT_PACKAGE
@@ -14,7 +15,8 @@ struct CarouselControlIcon: View {
     if let url = bundle.url(forResource: name, withExtension: "svg", subdirectory: "Icons"),
       let image = NSImage(contentsOf: url)
     {
-      Image(nsImage: image).resizable().frame(width: 40, height: 40)
+      Image(nsImage: image).renderingMode(.icon(colorScheme)).resizable()
+        .foregroundStyle(Theme.primary).frame(width: 40, height: 40)
         .frame(width: Self.hitSize, height: Self.hitSize).contentShape(Rectangle())
     }
   }
@@ -159,6 +161,7 @@ struct ModuleCarousel: View {
   var marked: Set<String> = []
   let onSelect: (Int) -> Void
   @State private var hoveredID: String?
+  @Environment(\.colorScheme) private var colorScheme
 
   private func offset(for index: Int) -> Int {
     let count = modules.count
@@ -190,7 +193,9 @@ struct ModuleCarousel: View {
           select(index)
         } label: {
           Image(nsImage: module.icon)
+            .renderingMode(.icon(colorScheme))
             .resizable().scaledToFit()
+            .foregroundStyle(Theme.primary)
             .frame(width: Self.iconSide, height: Self.iconSide)
             .opacity(offset == 0 || hoveredID == module.id ? 1 : abs(offset) == 1 ? 0.6 : 0.4)
             .frame(width: 96 * min(1, width / 536), height: 80)

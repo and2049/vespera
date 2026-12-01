@@ -35,6 +35,8 @@ final class LoadedModule: Identifiable {
   /// The amp's main-window background, with only its PNG header checked; `AmpCatalog` decodes
   /// and fully validates it when the amp is selected. Nil keeps the plain window colour.
   let windowBackground: URL?
+  /// The amp's declared window appearance; nil chooses one from the window background.
+  let appearance: WindowAppearance?
   /// The routes a Special FX module can take; one unless `routeSelector` chooses among them.
   let routes: [SpecialFXRoute]
   /// The parameter whose value chooses the route.
@@ -70,6 +72,9 @@ final class LoadedModule: Identifiable {
   private(set) var uiAPI: UnsafePointer<vs_module_ui_api>?
   /// The manifest-declared layout the host renders itself; when set, `uiAPI` is not used.
   private(set) var layout: (resources: URL, path: String)?
+  /// The host-drawn cabinet panel the manifest declares; when set, neither `layout` nor `uiAPI`
+  /// is used.
+  let cabinetPanel: LoadedCabinetPanel?
   private var parameterAPI: UnsafePointer<vs_module_parameter_api>?
   private var stateAPI: UnsafePointer<vs_module_state_api>?
   private enum State { case idle, prepared }
@@ -202,6 +207,32 @@ final class LoadedModule: Identifiable {
     }
   }
 
+  /// Checks a cabinet panel declaration against the module's parameters; the panel reads and
+  /// writes them, so the module must export the parameter value extension.
+  private static func validate(
+    _ panel: CabinetPanelLayout, api: UnsafePointer<vs_module_api>,
+    displays: [VesperaParameterDisplay], bypass: UInt32?, library: UnsafeMutableRawPointer,
+    package: URL
+  ) throws {
+    do {
+      guard let symbol = dlsym(library, VS_MODULE_PARAMETER_ENTRY_NAME),
+        let ext = unsafeBitCast(symbol, to: vs_module_parameter_entry_fn.self)(
+          UInt32(VS_MODULE_PARAMETER_ABI_VERSION)),
+        ext.pointee.struct_size >= MemoryLayout<vs_module_parameter_api>.size,
+        ext.pointee.get_value != nil, ext.pointee.set_value != nil
+      else {
+        throw AmpError.message("cabinetPanel requires the parameter value extension")
+      }
+      try panel.validate(
+        parameters: Array(
+          UnsafeBufferPointer(
+            start: api.pointee.parameters, count: Int(api.pointee.parameter_count))),
+        displays: displays, bypass: bypass)
+    } catch {
+      throw AmpError.message("\(package.lastPathComponent): \(error.localizedDescription)")
+    }
+  }
+
   /// The route the control instance's selector value chooses, or the only route.
   var route: SpecialFXRoute {
     guard let routeSelector, let value = try? value(routeSelector) else { return routes[0] }
@@ -301,6 +332,11 @@ final class LoadedModule: Identifiable {
     }
     let layout = try manifest.layout(relativeTo: directory)
     let windowBackground = try manifest.windowBackground(relativeTo: directory)
+    let appearance = try manifest.declaredAppearance()
+    let cabinetPanel: LoadedCabinetPanel?
+    do { cabinetPanel = try manifest.cabinetPanelLayout(relativeTo: directory)?.loaded() } catch {
+      throw AmpError.message("\(directory.lastPathComponent): \(error.localizedDescription)")
+    }
     let routing = try manifest.specialFXRoutes()
     let routeDescription = try manifest.routeDescription()
     if manifest.eq != nil && category != "amp" {
@@ -328,6 +364,11 @@ final class LoadedModule: Identifiable {
       try Self.validate(
         routing, api: api, displays: displays, bypass: capabilities.bypassParameter,
         library: library, url)
+      if let cabinetPanel {
+        try Self.validate(
+          cabinetPanel.layout, api: api, displays: displays, bypass: capabilities.bypassParameter,
+          library: library, package: directory)
+      }
       let fileSlots = try Self.fileSlots(library: library, url)
       if let layout {
         try VesperaLayoutRenderer.validateFileSlots(
@@ -376,6 +417,8 @@ final class LoadedModule: Identifiable {
       self.cabinetPreview = previewURL.flatMap { NSImage(contentsOf: $0) }
       self.cabinetPreviewHeight = max(0, manifest.cabinetPreviewHeight ?? 0)
       self.windowBackground = windowBackground
+      self.appearance = appearance
+      self.cabinetPanel = cabinetPanel
       self.routes = routing.routes
       self.routeSelector = routing.selector
       self.routeDescription = routeDescription
@@ -403,7 +446,9 @@ final class LoadedModule: Identifiable {
       }
       if parameterAPI != nil, let layout {
         self.layout = layout
-      } else if parameterAPI != nil, let symbol = dlsym(library, VS_MODULE_UI_ENTRY_NAME) {
+      } else if parameterAPI != nil, cabinetPanel == nil,
+        let symbol = dlsym(library, VS_MODULE_UI_ENTRY_NAME)
+      {
         let entry = unsafeBitCast(symbol, to: vs_module_ui_entry_fn.self)
         if let ext = entry(UInt32(VS_MODULE_UI_ABI_VERSION)),
           ext.pointee.struct_size >= MemoryLayout<vs_module_ui_api>.size,
@@ -458,7 +503,8 @@ final class LoadedModule: Identifiable {
       ModuleParameter(
         id: descriptor.id, name: String(cString: descriptor.name),
         unit: descriptor.unit.map { String(cString: $0) } ?? "",
-        minimum: descriptor.minimum, maximum: descriptor.maximum, display: display)
+        minimum: descriptor.minimum, maximum: descriptor.maximum,
+        defaultValue: descriptor.default_value, display: display)
     }
   }
 

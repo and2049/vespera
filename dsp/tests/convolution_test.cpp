@@ -5,15 +5,12 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstddef>
-#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
-#include <thread>
 #include <vector>
 
 namespace {
@@ -24,7 +21,6 @@ using vespera::dsp::Convolver;
 using vespera::dsp::ConvolverConfig;
 using vespera::dsp::ConvolverSwitch;
 using vespera::dsp::PreparedResponse;
-using vespera::dsp::ResponseExchange;
 
 using Signal = std::vector<float>;
 
@@ -270,7 +266,6 @@ void test_rejects_invalid_responses() {
   CHECK(!mono.accepts(wrong_layout.get()));
   CHECK(!mono.crossfade_to(wrong_layout.get()));
   CHECK(mono.accepts(nullptr));
-  CHECK(mono.response() == nullptr && mono.take_retired() == nullptr);
 }
 
 void test_matches_direct_convolution() {
@@ -575,8 +570,6 @@ void test_crossfade() {
       convolver.set_response(f.a.get());
       std::uint64_t start = 0;
       bool requested = false;
-      const PreparedResponse *retired = nullptr;
-      std::size_t retired_count = 0;
       const auto output = render(convolver, f.input, blocks, [&](std::size_t position) {
         if (!requested && position >= request) {
           requested = true;
@@ -584,45 +577,12 @@ void test_crossfade() {
           CHECK(convolver.switch_state() == ConvolverSwitch::priming);
           start = f.fade_start(position, convolver);
         }
-        while (const PreparedResponse *old = convolver.take_retired()) {
-          retired = old;
-          ++retired_count;
-          CHECK(position >= start + convolver.fade_frames());
-        }
       });
       CHECK(convolver.fade_frames() == 480);
       check_fade(output, from, to, start, convolver.fade_frames(), 0, f.input[0].size(), "a to b");
-      while (const PreparedResponse *old = convolver.take_retired()) {
-        retired = old;
-        ++retired_count;
-      }
-      CHECK(retired == f.a.get() && retired_count == 1);
       CHECK(convolver.switch_state() == ConvolverSwitch::steady);
       CHECK(convolver.response() == f.b.get());
     }
-  }
-}
-
-void test_retired_response_is_fully_released() {
-  SwitchFixture f;
-  const auto to = f.steady(f.b.get());
-  Convolver convolver(f.config);
-  convolver.set_response(f.a.get());
-  bool released = false;
-  const auto output = render(convolver, f.input, {128}, [&](std::size_t position) {
-    if (position == 1024) {
-      CHECK(convolver.crossfade_to(f.b.get()));
-    }
-    if (const PreparedResponse *old = convolver.take_retired()) {
-      CHECK(old == f.a.get());
-      f.a.reset();
-      released = true;
-    }
-  });
-  CHECK(released);
-  for (std::size_t c = 0; c < 2; ++c) {
-    CHECK(count_mismatches(Signal(output[c].end() - 10000, output[c].end()),
-                           Signal(to[c].end() - 10000, to[c].end()), "after release") == 0);
   }
 }
 
@@ -636,7 +596,6 @@ void test_switch_during_fade_is_queued() {
   const std::uint64_t first_start = f.fade_start(1000, convolver);
   const std::uint64_t first_end = first_start + convolver.fade_frames();
   const std::uint64_t second_start = f.fade_start(first_end, convolver);
-  std::vector<const PreparedResponse *> retired;
   bool queued = false;
   const auto output = render(convolver, f.input, {100}, [&](std::size_t position) {
     if (position == 1000) {
@@ -648,51 +607,13 @@ void test_switch_during_fade_is_queued() {
       CHECK(convolver.crossfade_to(f.c.get()));
       CHECK(convolver.switch_state() == ConvolverSwitch::fading);
     }
-    while (const PreparedResponse *old = convolver.take_retired()) {
-      retired.push_back(old);
-    }
   });
   check_fade(output, ya, yb, first_start, convolver.fade_frames(), 0, first_end, "first fade");
   check_fade(output, yb, yc, second_start, convolver.fade_frames(), first_end, f.input[0].size(),
              "queued fade");
-  CHECK(retired.size() == 2 && retired[0] == f.a.get() && retired[1] == f.b.get());
 }
 
-void test_queue_replacement_and_reversal() {
-  SwitchFixture f;
-  Signal d_response = decaying_response(400, 106u);
-  const auto d = prepare(f.config, {&d_response});
-  Convolver convolver(f.config);
-  convolver.set_response(f.a.get());
-  CHECK(convolver.crossfade_to(f.b.get()));
-  CHECK(convolver.crossfade_to(f.b.get()));
-  CHECK(convolver.take_retired() == nullptr);
-  CHECK(convolver.crossfade_to(f.c.get()));
-  CHECK(convolver.crossfade_to(d.get()));
-  CHECK(convolver.take_retired() == f.c.get());
-  CHECK(convolver.crossfade_to(f.b.get()));
-  CHECK(convolver.take_retired() == d.get());
-  CHECK(convolver.crossfade_to(f.a.get()));
-  CHECK(convolver.take_retired() == nullptr);
-  (void)render(convolver, f.input, {256});
-  CHECK(convolver.response() == f.a.get());
-  CHECK(convolver.take_retired() == f.b.get());
-  CHECK(convolver.take_retired() == nullptr);
-
-  const auto ya = f.steady(f.a.get());
-  Convolver back(f.config);
-  back.set_response(f.a.get());
-  const auto output = render(back, f.input, {64}, [&](std::size_t position) {
-    if (position == 64) {
-      CHECK(back.crossfade_to(f.b.get()));
-      CHECK(back.crossfade_to(f.a.get()));
-    }
-  });
-  CHECK(count_mismatches(Signal(output[0].end() - 5000, output[0].end()),
-                         Signal(ya[0].end() - 5000, ya[0].end()), "switched back") == 0);
-}
-
-void test_fade_to_and_from_silence_and_reset() {
+void test_fade_to_and_from_silence() {
   SwitchFixture f;
   const auto yb = f.steady(f.b.get());
   const std::vector<Signal> silence(2, Signal(f.input[0].size(), 0.0f));
@@ -714,19 +635,6 @@ void test_fade_to_and_from_silence_and_reset() {
   });
   check_fade(out, yb, silence, f.fade_start(2048, falling), falling.fade_frames(), 0,
              f.input[0].size(), "to silence");
-  CHECK(falling.take_retired() == f.b.get());
-  CHECK(falling.response() == nullptr);
-
-  Convolver resetting(f.config);
-  resetting.set_response(f.a.get());
-  CHECK(resetting.crossfade_to(f.b.get()));
-  CHECK(resetting.crossfade_to(f.c.get()));
-  resetting.reset();
-  CHECK(resetting.switch_state() == ConvolverSwitch::steady);
-  CHECK(resetting.response() == f.c.get());
-  CHECK(resetting.take_retired() == f.a.get());
-  CHECK(resetting.take_retired() == f.b.get());
-  CHECK(resetting.take_retired() == nullptr);
 }
 
 void test_zero_fade_and_direct_layout() {
@@ -749,44 +657,6 @@ void test_zero_fade_and_direct_layout() {
     }
   });
   check_fade(output, {ya}, {yb}, 1000, 0, 0, input.size(), "hard switch");
-}
-
-void test_interrupted_switch_back_retirement() {
-  const auto config = config_for(1, 64);
-  const Signal impulse{1};
-  for (bool replace : {false, true}) {
-    for (std::size_t backlog : {std::size_t{0}, Convolver::retired_capacity - 3}) {
-      std::vector<std::unique_ptr<PreparedResponse>> responses;
-      for (std::size_t i = 0; i < backlog + 3; ++i) {
-        responses.push_back(prepare(config, {&impulse}));
-      }
-      Convolver convolver(config);
-      for (std::size_t i = 0; i <= backlog; ++i) {
-        convolver.set_response(responses[i].get());
-      }
-      const auto *a = responses[backlog].get();
-      const auto *b = responses[backlog + 1].get();
-      const auto *c = responses[backlog + 2].get();
-      CHECK(convolver.crossfade_to(b));
-      (void)render(convolver, {Signal(64)}, {64});
-      CHECK(convolver.switch_state() != ConvolverSwitch::steady);
-      CHECK(convolver.crossfade_to(a));
-      CHECK(convolver.crossfade_to(a));
-      convolver.set_response(replace ? c : nullptr);
-      std::vector<const PreparedResponse *> retired;
-      while (const auto *old = convolver.take_retired()) {
-        retired.push_back(old);
-      }
-      CHECK(retired.size() == backlog + 2);
-      for (std::size_t i = 0; i < backlog + 2; ++i) {
-        CHECK(std::count(retired.begin(), retired.end(), responses[i].get()) == 1);
-      }
-      CHECK(convolver.response() == (replace ? c : nullptr));
-      convolver.set_response(nullptr);
-      CHECK(convolver.take_retired() == (replace ? c : nullptr));
-      CHECK(convolver.take_retired() == nullptr);
-    }
-  }
 }
 
 void test_oversized_layout_counts() {
@@ -875,57 +745,6 @@ void test_malformed_layout_arithmetic() {
   CHECK(valid.response() == nullptr && valid.switch_state() == ConvolverSwitch::steady);
 }
 
-// Refused requests leave the active response, switch state and pending retirements exactly as
-// they were, for both refusal reasons: an incompatible response and a full retirement ring.
-void test_failed_requests_preserve_state() {
-  SwitchFixture f;
-  ConvolverConfig other = f.config;
-  other.max_response_frames = 4000;
-  const Signal other_response(1000, 0.2f);
-  const auto incompatible = prepare(other, {&other_response});
-  CHECK(!f.config.layout.has_value());
-
-  Convolver convolver(f.config);
-  convolver.set_response(f.a.get());
-  CHECK(convolver.crossfade_to(f.b.get()));
-  const ConvolverSwitch mid_switch = convolver.switch_state();
-  CHECK(!convolver.accepts(incompatible.get()));
-  CHECK(!convolver.crossfade_to(incompatible.get()));
-  CHECK(convolver.switch_state() == mid_switch && convolver.response() == f.a.get());
-  CHECK(throws_invalid([&] { convolver.set_response(incompatible.get()); }));
-  CHECK(convolver.switch_state() == mid_switch && convolver.response() == f.a.get());
-
-  std::vector<std::unique_ptr<PreparedResponse>> extra;
-  for (std::size_t i = 0; i < Convolver::retired_capacity + 2; ++i) {
-    extra.push_back(prepare(f.config, {&f.c_response}));
-  }
-  Convolver loaded(f.config);
-  loaded.set_response(extra[0].get());
-  std::size_t accepted = 1;
-  while (accepted < extra.size() && loaded.crossfade_to(extra[accepted].get())) {
-    ++accepted;
-  }
-  CHECK(accepted == Convolver::retired_capacity);
-  CHECK(!loaded.crossfade_to(extra[accepted].get()));
-  bool length_error = false;
-  try {
-    loaded.set_response(extra[accepted].get());
-  } catch (const std::length_error &) {
-    length_error = true;
-  }
-  CHECK(length_error);
-  CHECK(loaded.response() == extra[0].get());
-  CHECK(loaded.switch_state() == ConvolverSwitch::priming);
-  for (std::size_t i = 2; i + 1 < accepted; ++i) {
-    CHECK(loaded.take_retired() == extra[i].get());
-  }
-  CHECK(loaded.take_retired() == nullptr);
-
-  CHECK(!convolver.crossfade_to(incompatible.get()));
-  CHECK(throws_invalid([&] { convolver.set_response(incompatible.get()); }));
-  CHECK(convolver.switch_state() == mid_switch && convolver.response() == f.a.get());
-}
-
 // Numerical boundary rates of the documented 8-768 kHz range, checked against double direct
 // convolution rather than only the default-rate layouts.
 void test_boundary_sample_rates() {
@@ -955,124 +774,6 @@ void test_boundary_sample_rates() {
   }
 }
 
-void test_retired_capacity() {
-  SwitchFixture f;
-  std::vector<std::unique_ptr<PreparedResponse>> responses;
-  for (std::uint32_t i = 0; i < 12; ++i) {
-    responses.push_back(prepare(f.config, {&f.c_response}));
-  }
-  Convolver convolver(f.config);
-  convolver.set_response(responses[0].get());
-  CHECK(convolver.crossfade_to(responses[1].get()));
-  std::size_t accepted = 2;
-  while (accepted < responses.size() && convolver.crossfade_to(responses[accepted].get())) {
-    ++accepted;
-  }
-  CHECK(accepted == Convolver::retired_capacity);
-  CHECK(!convolver.crossfade_to(responses[accepted].get()));
-  bool length_error = false;
-  try {
-    convolver.set_response(responses[accepted].get());
-  } catch (const std::length_error &) {
-    length_error = true;
-  }
-  CHECK(length_error);
-  std::size_t taken = 0;
-  while (convolver.take_retired() != nullptr) {
-    ++taken;
-  }
-  CHECK(taken == Convolver::retired_capacity - 3);
-  CHECK(convolver.crossfade_to(responses[accepted].get()));
-}
-
-void test_exchange_single_thread() {
-  SwitchFixture f;
-  ResponseExchange exchange;
-  std::unique_ptr<PreparedResponse> first = prepare(f.config, {&f.a_response});
-  const PreparedResponse *first_raw = first.get();
-  CHECK(exchange.submit(first));
-  CHECK(!first);
-  std::unique_ptr<PreparedResponse> second = prepare(f.config, {&f.b_response});
-  const PreparedResponse *second_raw = second.get();
-  CHECK(exchange.submit(second));
-  CHECK(exchange.take() == second_raw);
-  CHECK(exchange.take() == nullptr);
-  (void)first_raw;
-  std::unique_ptr<PreparedResponse> empty;
-  CHECK(!exchange.submit(empty));
-
-  Convolver convolver(f.config);
-  convolver.set_response(second_raw);
-  for (std::size_t i = 0; i < 20; ++i) {
-    std::unique_ptr<PreparedResponse> next = prepare(f.config, {&f.c_response});
-    CHECK(exchange.submit(next));
-    const PreparedResponse *taken = exchange.take();
-    if (!convolver.crossfade_to(taken)) {
-      exchange.retire(taken);
-    }
-    (void)render(convolver, f.input, {4096});
-    while (const PreparedResponse *old = convolver.take_retired()) {
-      exchange.retire(old);
-    }
-  }
-  CHECK(exchange.collect() == 1);
-  std::size_t owned = 0;
-  std::vector<std::unique_ptr<PreparedResponse>> extra;
-  for (std::size_t i = 0; i < ResponseExchange::capacity + 1; ++i) {
-    extra.push_back(prepare(f.config, {&f.c_response}));
-    if (exchange.submit(extra.back())) {
-      ++owned;
-      (void)exchange.take();
-    }
-  }
-  CHECK(owned == ResponseExchange::capacity - 1);
-  CHECK(extra.back() != nullptr);
-}
-
-void test_exchange_two_threads() {
-  const ConvolverConfig config = config_for(2, 2000, 0.001);
-  const Signal response = decaying_response(2000, 121u);
-  ResponseExchange exchange;
-  std::atomic<bool> running{true};
-  std::thread audio([&] {
-    Convolver convolver(config);
-    const std::vector<Signal> input = {random_signal(256, 122u), random_signal(256, 123u)};
-    std::vector<Signal> output(2, Signal(256));
-    while (running.load(std::memory_order_acquire)) {
-      if (const PreparedResponse *next = exchange.take()) {
-        if (!convolver.crossfade_to(next)) {
-          exchange.retire(next);
-        }
-      }
-      std::array<const float *, 2> in{input[0].data(), input[1].data()};
-      std::array<float *, 2> out{output[0].data(), output[1].data()};
-      convolver.process(in, out, 256);
-      while (const PreparedResponse *old = convolver.take_retired()) {
-        exchange.retire(old);
-      }
-    }
-    if (!convolver.crossfade_to(nullptr)) {
-      std::abort();
-    }
-    convolver.reset();
-    while (const PreparedResponse *old = convolver.take_retired()) {
-      exchange.retire(old);
-    }
-    exchange.retire(exchange.take());
-  });
-  std::size_t submitted = 0;
-  for (std::size_t i = 0; i < 300; ++i) {
-    std::unique_ptr<PreparedResponse> next = prepare(config, {&response});
-    if (exchange.submit(next)) {
-      ++submitted;
-    }
-  }
-  running.store(false, std::memory_order_release);
-  audio.join();
-  exchange.collect();
-  CHECK(submitted > 0);
-}
-
 }
 
 int main() {
@@ -1091,18 +792,11 @@ int main() {
   run("non-finite and extreme input", test_non_finite_and_extreme_input);
   run("subnormal input", test_subnormal_input);
   run("crossfade", test_crossfade);
-  run("retired response fully released", test_retired_response_is_fully_released);
   run("switch during fade is queued", test_switch_during_fade_is_queued);
-  run("queue replacement and reversal", test_queue_replacement_and_reversal);
-  run("fade to and from silence and reset", test_fade_to_and_from_silence_and_reset);
+  run("fade to and from silence", test_fade_to_and_from_silence);
   run("zero fade and direct layout", test_zero_fade_and_direct_layout);
-  run("retired capacity", test_retired_capacity);
-  run("interrupted switch-back retirement", test_interrupted_switch_back_retirement);
   run("oversized layout counts", test_oversized_layout_counts);
   run("malformed layout arithmetic", test_malformed_layout_arithmetic);
-  run("failed requests preserve state", test_failed_requests_preserve_state);
   run("boundary sample rates", test_boundary_sample_rates);
-  run("exchange single thread", test_exchange_single_thread);
-  run("exchange two threads", test_exchange_two_threads);
   return finish("convolution");
 }

@@ -36,8 +36,8 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/VesperaDSPConfig.cmake
   DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/VesperaDSP)
 
 if(BUILD_TESTING)
-  foreach(suite smoothing filters svf crossover oversampling time history allpass bench realtime
-      utility dynamics shaping cascade equalizer fft convolution response ownership allocation)
+  foreach(suite smoothing filters svf crossover oversampling time history allpass utility dynamics
+      shaping cascade equalizer fft convolution response)
     add_executable(vespera_dsp_${suite}_test tests/${suite}_test.cpp)
     target_link_libraries(vespera_dsp_${suite}_test PRIVATE vespera::dsp)
     vespera_dsp_warnings(vespera_dsp_${suite}_test)

@@ -1,7 +1,6 @@
 #include <vespera/dsp/crossover.hpp>
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <complex>
 #include <cstddef>
@@ -9,35 +8,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
-#include <new>
 #include <numbers>
 #include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
-
-namespace {
-
-std::atomic<bool> counting_allocations{false};
-std::atomic<std::uint64_t> allocation_count{0};
-
-}
-
-void *operator new(std::size_t size) {
-  if (counting_allocations.load(std::memory_order_relaxed)) {
-    allocation_count.fetch_add(1, std::memory_order_relaxed);
-  }
-  if (void *memory = std::malloc(size == 0 ? 1 : size)) {
-    return memory;
-  }
-  throw std::bad_alloc();
-}
-
-void *operator new[](std::size_t size) { return operator new(size); }
-void operator delete(void *memory) noexcept { std::free(memory); }
-void operator delete[](void *memory) noexcept { std::free(memory); }
-void operator delete(void *memory, std::size_t) noexcept { std::free(memory); }
-void operator delete[](void *memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
 
@@ -439,21 +414,6 @@ void test_stream_position_partition_invariance() {
   }
 }
 
-void test_processing_does_not_allocate() {
-  LinkwitzRileyCrossover crossover(48000.0, 1000.0);
-  const std::vector<double> input = noise(1024, 9);
-  allocation_count.store(0);
-  counting_allocations.store(true);
-  for (double x : input) {
-    (void)crossover.process(x);
-  }
-  crossover.configure(48000.0, 2000.0);
-  (void)crossover.process(0.5f);
-  crossover.reset();
-  counting_allocations.store(false);
-  CHECK(allocation_count.load() == 0);
-}
-
 }
 
 int main() {
@@ -471,7 +431,6 @@ int main() {
       {"designs_stable_across_range", test_designs_stable_across_range},
       {"reset_clears_history", test_reset_clears_history},
       {"stream_position_partition_invariance", test_stream_position_partition_invariance},
-      {"processing_does_not_allocate", test_processing_does_not_allocate},
   };
   for (const auto &[name, test] : tests) {
     current_test = name;

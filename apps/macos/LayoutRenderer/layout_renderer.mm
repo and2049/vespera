@@ -69,6 +69,10 @@
   return parameter.described;
 }
 
+- (BOOL)showsValues {
+  return parameter.shows_values();
+}
+
 - (NSString *)textForValue:(float)value {
   return vs_layout_string(parameter.text(value));
 }

@@ -1,9 +1,21 @@
 import CoreGraphics
 import Foundation
 
+/// How a `ControlKnob` shows, bounds and accepts the value it edits.
+protocol KnobReadout {
+  var range: ClosedRange<Double> { get }
+  /// The change one arrow key or accessibility increment makes.
+  var step: Double { get }
+  func text(_ value: Double) -> String
+  /// `proposed` as a value the control can take, or nil when it is not one.
+  func clamped(_ proposed: Double) -> Double?
+  /// The value typed in `text`, or nil when the text is not a value.
+  func value(from text: String) -> Double?
+}
+
 /// How one top-row global readout shows and accepts a value: its bounds, drag step, shown
 /// decimals and unit.
-struct GlobalReadout: Equatable {
+struct GlobalReadout: KnobReadout, Equatable {
   let range: ClosedRange<Double>
   let step: Double
   let decimals: Int
@@ -48,6 +60,15 @@ extension GlobalReadout {
   static let outputGain = GlobalReadout(range: -60...24, step: 0.1, decimals: 1, unit: "dB")
 }
 
+/// Lets readout parameters typed as `KnobReadout` name the global readouts as `.inputGain` etc.
+extension KnobReadout where Self == GlobalReadout {
+  static var inputGain: GlobalReadout { GlobalReadout.inputGain }
+  static var gateThreshold: GlobalReadout { GlobalReadout.gateThreshold }
+  static var transpose: GlobalReadout { GlobalReadout.transpose }
+  static var doublerDelay: GlobalReadout { GlobalReadout.doublerDelay }
+  static var outputGain: GlobalReadout { GlobalReadout.outputGain }
+}
+
 /// The text-entry state of a readout: the draft being typed and whether the field is open.
 ///
 /// A newly opened field has not yet received keyboard focus, so a focus loss reported before
@@ -60,7 +81,7 @@ struct GlobalReadoutEditor: Equatable {
 
   var isEditing: Bool { phase != .closed }
 
-  mutating func begin(_ value: Double, readout: GlobalReadout) {
+  mutating func begin(_ value: Double, readout: some KnobReadout) {
     draft = readout.text(value)
     phase = .awaitingFocus
   }
@@ -84,7 +105,7 @@ struct GlobalReadoutEditor: Equatable {
   }
 
   /// Ends editing and returns the typed value, or nil when the text is not a finite number.
-  mutating func finish(readout: GlobalReadout) -> Double? {
+  mutating func finish(readout: some KnobReadout) -> Double? {
     let typed = draft
     draft = ""
     phase = .closed

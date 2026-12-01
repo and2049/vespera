@@ -80,6 +80,130 @@ static const vs_ui_gray VS_UI_FILL_OFF_BORDER = {0.4, 1};
 static const vs_ui_rgb VS_UI_STATUS_WARNING = {1, 0.62, 0.04};
 static const vs_ui_rgb VS_UI_STATUS_CLIP = {1, 0.23, 0.19};
 
+/* Shade at the foot of the amp and cabinet pages, under the carousel row. */
+static const vs_ui_gray VS_UI_SCRIM_BOTTOM = {0, 0.65};
+
+/* The host window's colour scheme. The VS_UI_* colour constants above are the dark palette. */
+typedef enum vs_ui_appearance {
+  VS_UI_APPEARANCE_DARK = 0,
+  VS_UI_APPEARANCE_LIGHT = 1
+} vs_ui_appearance;
+
+typedef struct vs_ui_palette {
+  vs_ui_gray surface_window;
+  vs_ui_gray surface_panel;
+  vs_ui_gray surface_header;
+  vs_ui_gray surface_inset;
+  vs_ui_gray surface_inset_hover;
+  vs_ui_gray surface_highlight;
+  vs_ui_gray surface_control;
+  vs_ui_gray surface_placeholder;
+  vs_ui_gray surface_track;
+  vs_ui_gray surface_raised;
+  vs_ui_gray hover_wash;
+  vs_ui_gray separator;
+  vs_ui_gray dial_track;
+  vs_ui_gray dial_face;
+  vs_ui_gray dial_rim;
+  vs_ui_gray meter_track;
+  vs_ui_gray meter_level;
+  vs_ui_gray border;
+  vs_ui_gray border_hover;
+  vs_ui_gray border_subtle;
+  vs_ui_gray divider;
+  vs_ui_gray focus;
+  vs_ui_gray scrim;
+  vs_ui_gray scrim_bottom;
+  vs_ui_gray text_primary;
+  vs_ui_gray text_label;
+  vs_ui_gray text_secondary;
+  vs_ui_gray text_muted;
+  vs_ui_gray text_on_fill;
+  vs_ui_gray fill_strong;
+  vs_ui_gray fill_off_border;
+  vs_ui_rgb status_warning;
+  vs_ui_rgb status_clip;
+} vs_ui_palette;
+
+/* Repeats the constants above because C cannot initialise a static from another object. */
+static const vs_ui_palette VS_UI_PALETTE_DARK = {
+    .surface_window = {0.09, 1},
+    .surface_panel = {0.17, 1},
+    .surface_header = {0.12, 1},
+    .surface_inset = {0.065, 1},
+    .surface_inset_hover = {0.09, 1},
+    .surface_highlight = {0.15, 1},
+    .surface_control = {0.11, 1},
+    .surface_placeholder = {0.13, 1},
+    .surface_track = {0.24, 1},
+    .surface_raised = {0.2, 1},
+    .hover_wash = {1, 0.025},
+    .separator = {0.19, 1},
+    .dial_track = {0.19, 1},
+    .dial_face = {0.21, 1},
+    .dial_rim = {0.4, 1},
+    .meter_track = {0.18, 1},
+    .meter_level = {1, 0.85},
+    .border = {0.25, 1},
+    .border_hover = {1, 0.16},
+    .border_subtle = {1, 0.12},
+    .divider = {1, 0.08},
+    .focus = {1, 0.5},
+    .scrim = {0, 0.55},
+    .scrim_bottom = {0, 0.65},
+    .text_primary = {0.88, 1},
+    .text_label = {0.75, 1},
+    .text_secondary = {0.55, 1},
+    .text_muted = {0.35, 1},
+    .text_on_fill = {0.12, 1},
+    .fill_strong = {0.92, 1},
+    .fill_off_border = {0.4, 1},
+    .status_warning = {1, 0.62, 0.04},
+    .status_clip = {1, 0.23, 0.19},
+};
+
+/* Dark ink on a pale backdrop: raised surfaces are lighter than the window, as in the dark
+   palette, while insets and fills invert so that controls stay dark-on-light. */
+static const vs_ui_palette VS_UI_PALETTE_LIGHT = {
+    .surface_window = {0.84, 1},
+    .surface_panel = {0.91, 1},
+    .surface_header = {0.87, 1},
+    .surface_inset = {0.95, 1},
+    .surface_inset_hover = {0.98, 1},
+    .surface_highlight = {0.86, 1},
+    .surface_control = {0.82, 1},
+    .surface_placeholder = {0.88, 1},
+    .surface_track = {0.86, 1},
+    .surface_raised = {0.91, 1},
+    .hover_wash = {0, 0.04},
+    .separator = {0.72, 1},
+    .dial_track = {0.74, 1},
+    .dial_face = {0.91, 1},
+    .dial_rim = {0.6, 1},
+    .meter_track = {0.93, 1},
+    .meter_level = {0, 0.85},
+    .border = {0.74, 1},
+    .border_hover = {0, 0.22},
+    .border_subtle = {0, 0.14},
+    .divider = {0, 0.1},
+    .focus = {0, 0.5},
+    .scrim = {0, 0.25},
+    .scrim_bottom = {0.88, 0.8},
+    .text_primary = {0.11, 1},
+    .text_label = {0.24, 1},
+    .text_secondary = {0.42, 1},
+    .text_muted = {0.58, 1},
+    .text_on_fill = {0.94, 1},
+    .fill_strong = {0.12, 1},
+    .fill_off_border = {0.55, 1},
+    .status_warning = {0.72, 0.4, 0},
+    .status_clip = {0.86, 0.13, 0.1},
+};
+
+static inline vs_ui_palette vs_ui_palette_for(vs_ui_appearance appearance) {
+  return appearance == VS_UI_APPEARANCE_LIGHT ? VS_UI_PALETTE_LIGHT : VS_UI_PALETTE_DARK;
+}
+
 static const double VS_UI_OPACITY_DISABLED = 0.4;
 static const double VS_UI_OPACITY_PRESSED = 0.7;
 static const double VS_UI_BORDER_WIDTH = 1;
