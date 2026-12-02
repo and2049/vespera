@@ -7,12 +7,8 @@ struct CarouselControlIcon: View {
   @Environment(\.colorScheme) private var colorScheme
 
   var body: some View {
-    #if SWIFT_PACKAGE
-      let bundle = Bundle.module
-    #else
-      let bundle = Bundle.main
-    #endif
-    if let url = bundle.url(forResource: name, withExtension: "svg", subdirectory: "Icons"),
+    if let url = Bundle.resources.url(
+      forResource: name, withExtension: "svg", subdirectory: "Icons"),
       let image = NSImage(contentsOf: url)
     {
       Image(nsImage: image).renderingMode(.icon(colorScheme)).resizable()

@@ -108,6 +108,11 @@ jobs:
           requirement="$(codesign -d -r- build/vespera.app 2>&1 | tail -1)"
           echo "$requirement"
           [[ "$requirement" == *'certificate leaf = H"'* ]]
+          # The packaged app must find its resources without the build tree it was made from.
+          built="$(swift build --package-path apps/macos -c release --show-bin-path)/VesperaUI_VesperaUI.bundle"
+          mv "$built" "$built.hidden"
+          build/vespera.app/Contents/MacOS/vespera --check-resources
+          mv "$built.hidden" "$built"
       - name: Package and sign update
         if: steps.version.outputs.tag
         env:

@@ -50,7 +50,7 @@ enum ModuleTab: String, CaseIterable, Identifiable {
   @MainActor private static let images = Dictionary(
     uniqueKeysWithValues: allCases.compactMap { tab -> (ModuleTab, NSImage)? in
       guard
-        let url = Bundle.module.url(
+        let url = Bundle.resources.url(
           forResource: tab.rawValue, withExtension: "svg", subdirectory: "Icons"),
         let image = NSImage(contentsOf: url)
       else { return nil }
@@ -374,6 +374,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 struct VesperaApp {
   @MainActor
   static func main() {
+    if CommandLine.arguments.contains("--check-resources") {
+      let missing = ModuleTab.allCases.filter {
+        Bundle.resources.url(forResource: $0.rawValue, withExtension: "svg", subdirectory: "Icons")
+          == nil
+      }
+      exit(missing.isEmpty ? 0 : 1)
+    }
     let app = NSApplication.shared
     let delegate = AppDelegate()
     app.setActivationPolicy(.regular)

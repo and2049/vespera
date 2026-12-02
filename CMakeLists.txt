@@ -60,9 +60,9 @@ endif()
 set(AUDIO_ENGINE_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(AUDIO_ENGINE_BUILD_TESTS ${VESPERA_UPSTREAM_TESTS} CACHE BOOL "" FORCE)
 FetchContent_Declare(audio_io_core
-  GIT_REPOSITORY https://github.com/and2049/audio-io-core.git
-  GIT_TAG 99da7c5f20f0fc1af5ffd4e5c8553dfebfeee5b8
-  GIT_PROGRESS TRUE
+  URL https://github.com/and2049/audio-io-core/releases/download/v0.3.1/audio-io-core-0.3.1.tar.gz
+  URL_HASH SHA256=1d8203247ddcdd2934dba1cec3ac7eabc7c02d91a3b1c79f04c2965323d60f11
+  DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(audio_io_core)
 
