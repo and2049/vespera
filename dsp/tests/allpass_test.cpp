@@ -1,50 +1,23 @@
 #include <vespera/dsp/allpass.hpp>
 
+#include "support.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <functional>
 #include <limits>
 #include <numbers>
-#include <stdexcept>
 #include <vector>
 
 namespace {
 
+using namespace test_support;
 using vespera::dsp::AllpassConfig;
 using vespera::dsp::FirstOrderAllpass;
 using vespera::dsp::SchroederAllpass;
 
-int failures = 0;
-const char *current_test = "";
-
-void check(bool condition, const char *expression, int line) {
-  if (!condition) {
-    ++failures;
-    std::fprintf(stderr, "%s:%d: %s failed\n", current_test, line, expression);
-  }
-}
-
-#define CHECK(expression) check((expression), #expression, __LINE__)
-
-bool near(double actual, double expected, double tolerance) {
-  return std::fabs(actual - expected) <= tolerance;
-}
-
-bool throws_invalid(const std::function<void()> &action) {
-  try {
-    action();
-  } catch (const std::invalid_argument &) {
-    return true;
-  }
-  return false;
-}
-
-constexpr double nan = std::numeric_limits<double>::quiet_NaN();
-constexpr double inf = std::numeric_limits<double>::infinity();
 constexpr double pi = std::numbers::pi;
 
 std::vector<float> sine(double frequency, double sample_rate, double amplitude,
@@ -85,7 +58,7 @@ void first_order_allpass_rejects_boundary_coefficients() {
   CHECK(throws_invalid([] { FirstOrderAllpass{1.0}; }));
   CHECK(throws_invalid([] { FirstOrderAllpass{-1.0}; }));
   CHECK(throws_invalid([] { FirstOrderAllpass{1.0000001}; }));
-  CHECK(throws_invalid([] { FirstOrderAllpass{nan}; }));
+  CHECK(throws_invalid([] { FirstOrderAllpass{qnan}; }));
   CHECK(throws_invalid([] { FirstOrderAllpass{inf}; }));
 
   FirstOrderAllpass allpass(0.5);
@@ -93,7 +66,7 @@ void first_order_allpass_rejects_boundary_coefficients() {
   CHECK(throws_invalid([&] { allpass.set_coefficient(1.0); }));
   CHECK(throws_invalid([&] { allpass.set_coefficient(-1.0); }));
   CHECK(throws_invalid([&] { allpass.set_coefficient(-1.5); }));
-  CHECK(throws_invalid([&] { allpass.set_coefficient(nan); }));
+  CHECK(throws_invalid([&] { allpass.set_coefficient(qnan); }));
   CHECK(!allpass.try_set_coefficient(1.0));
   CHECK(!allpass.try_set_coefficient(-1.0000000001));
   CHECK(!allpass.try_set_coefficient(inf));
@@ -152,8 +125,8 @@ void first_order_allpass_matches_independent_recurrence() {
     x_prev = x;
     y_prev = reference;
     const float output = allpass.process(input);
-    check(near(output, reference, 1e-6 + 1e-6 * std::fabs(reference)),
-          "independent first-order recurrence", __LINE__);
+    CHECK_MSG(near(output, reference, 1e-6 + 1e-6 * std::fabs(reference)),
+              "independent first-order recurrence");
   }
 }
 
@@ -224,8 +197,8 @@ void first_order_allpass_state_reset_and_spans() {
     const double reference = a * x + (x_prev - a * y_prev);
     x_prev = x;
     y_prev = reference;
-    check(near(allpass.process(input[n]), reference, 1e-6 + 1e-6 * std::fabs(reference)),
-          "coefficient change retains the direct-form history", __LINE__);
+    CHECK_MSG(near(allpass.process(input[n]), reference, 1e-6 + 1e-6 * std::fabs(reference)),
+              "coefficient change retains the direct-form history");
   }
 
   FirstOrderAllpass reset_filter(0.6);
@@ -234,8 +207,8 @@ void first_order_allpass_state_reset_and_spans() {
   reset_filter.reset();
   FirstOrderAllpass fresh(0.6);
   for (std::size_t n = 0; n < input.size(); ++n) {
-    check(reset_filter.process(input[n]) == fresh.process(input[n]),
-          "reset restores the initial state", __LINE__);
+    CHECK_MSG(reset_filter.process(input[n]) == fresh.process(input[n]),
+              "reset restores the initial state");
   }
 
   FirstOrderAllpass in_place(0.3);
@@ -246,8 +219,8 @@ void first_order_allpass_state_reset_and_spans() {
   separate.process(input, output);
   FirstOrderAllpass scalar(0.3);
   for (std::size_t i = 0; i < input.size(); ++i) {
-    check(buffered[i] == output[i] && output[i] == scalar.process(input[i]),
-          "span overloads agree with the scalar loop", __LINE__);
+    CHECK_MSG(buffered[i] == output[i] && output[i] == scalar.process(input[i]),
+              "span overloads agree with the scalar loop");
   }
 }
 
@@ -259,7 +232,7 @@ void schroeder_allpass_rejects_invalid_configuration() {
   CHECK(throws_invalid([] { SchroederAllpass{{48000.0, 8, 1.0}}; }));
   CHECK(throws_invalid([] { SchroederAllpass{{48000.0, 8, -1.0}}; }));
   CHECK(throws_invalid([] { SchroederAllpass{{48000.0, 8, 1.0000001}}; }));
-  CHECK(throws_invalid([] { SchroederAllpass{{48000.0, 8, nan}}; }));
+  CHECK(throws_invalid([] { SchroederAllpass{{48000.0, 8, qnan}}; }));
   CHECK(throws_invalid([] { SchroederAllpass{{1000.0, 8, 0.5}}; }));
 
   SchroederAllpass allpass({48000.0, 8, 0.5});
@@ -268,7 +241,7 @@ void schroeder_allpass_rejects_invalid_configuration() {
   CHECK(throws_invalid([&] { allpass.prepare({48000.0, 8, -1.5}); }));
   CHECK(throws_invalid([&] { allpass.set_gain(1.0); }));
   CHECK(!allpass.try_set_gain(-1.0));
-  CHECK(!allpass.try_set_gain(nan));
+  CHECK(!allpass.try_set_gain(qnan));
   CHECK(!allpass.try_set_gain(inf));
   CHECK(allpass.gain() == 0.5);
   CHECK(allpass.delay_samples() == 8);
@@ -317,8 +290,8 @@ void schroeder_allpass_impulse_matches_closed_form() {
         const double y = xd + g * (yd - x);
         x_history[n] = x;
         y_history[n] = static_cast<float>(y);
-        check(near(response[n], y, 1e-6 + 1e-6 * std::fabs(y)), "independent Schroeder recurrence",
-              __LINE__);
+        CHECK_MSG(near(response[n], y, 1e-6 + 1e-6 * std::fabs(y)),
+                  "independent Schroeder recurrence");
       }
     }
   }
@@ -363,8 +336,8 @@ void schroeder_allpass_decay_and_energy() {
   separate.process(input, output);
   SchroederAllpass scalar({48000.0, 16, 0.5});
   for (std::size_t i = 0; i < input.size(); ++i) {
-    check(buffered[i] == output[i] && output[i] == scalar.process(input[i]),
-          "span overloads agree with the scalar loop", __LINE__);
+    CHECK_MSG(buffered[i] == output[i] && output[i] == scalar.process(input[i]),
+              "span overloads agree with the scalar loop");
   }
 }
 
@@ -418,7 +391,7 @@ void schroeder_allpass_time_varying_gain_matches_recurrence() {
   for (std::size_t n = 0; n < signal.size(); ++n) {
     const double gain = 0.3 + 0.4 * std::sin(2.0 * pi * static_cast<double>(n) / 997.0);
     if (!allpass.try_set_gain(gain)) {
-      check(false, "try_set_gain", __LINE__);
+      CHECK_MSG(false, "try_set_gain");
     }
     const float output = allpass.process(signal[n]);
     const float x = signal[n];
@@ -427,8 +400,8 @@ void schroeder_allpass_time_varying_gain_matches_recurrence() {
     const double reference = xd + gain * (yd - x);
     x_history[n] = x;
     y_history[n] = static_cast<float>(reference);
-    check(near(output, reference, 1e-6 + 1e-6 * std::fabs(reference)),
-          "time-varying gain recurrence", __LINE__);
+    CHECK_MSG(near(output, reference, 1e-6 + 1e-6 * std::fabs(reference)),
+              "time-varying gain recurrence");
   }
 }
 
@@ -464,14 +437,14 @@ void allpass_time_varying_bounds_and_decay() {
     first_peak = std::max(first_peak, std::fabs(first_outputs[n]));
     schroeder_peak = std::max(schroeder_peak, std::fabs(schroeder_outputs[n]));
     if (n > driven) {
-      check(std::fabs(first_outputs[n]) <=
-                std::fabs(a) * std::fabs(first_outputs[n - 1]) * (1.0 + 1e-6) + 1e-12,
-            "first-order silent decay", __LINE__);
+      CHECK_MSG(std::fabs(first_outputs[n]) <=
+                    std::fabs(a) * std::fabs(first_outputs[n - 1]) * (1.0 + 1e-6) + 1e-12,
+                "first-order silent decay");
     }
     if (n >= driven + delay) {
-      check(std::fabs(schroeder_outputs[n]) <=
-                std::fabs(g) * std::fabs(schroeder_outputs[n - delay]) * (1.0 + 1e-6) + 1e-12,
-            "Schroeder silent decay", __LINE__);
+      CHECK_MSG(std::fabs(schroeder_outputs[n]) <=
+                    std::fabs(g) * std::fabs(schroeder_outputs[n - delay]) * (1.0 + 1e-6) + 1e-12,
+                "Schroeder silent decay");
     }
   }
   const double peak_bound = (1.0 + bound) / (1.0 - bound);
@@ -499,7 +472,7 @@ void allpass_block_partition_is_exact() {
         const double gain = 0.5 + 0.3 * std::sin(2.0 * pi * static_cast<double>(n) / 71.0);
         const double coefficient = 0.5 * std::sin(2.0 * pi * static_cast<double>(n) / 43.0);
         if (!allpass.try_set_gain(gain) || !first_order.try_set_coefficient(coefficient)) {
-          check(false, "real-time setters", __LINE__);
+          CHECK_MSG(false, "real-time setters");
         }
         const float delayed = allpass.process(input[n]);
         outputs.push_back(first_order.process(delayed));
@@ -512,9 +485,9 @@ void allpass_block_partition_is_exact() {
       {1}, {2}, {3}, {16}, {64}, {511}, {1, 2, 3, 16, 64, 511, 2000, 1}};
   for (const std::vector<std::size_t> &blocks : partitions) {
     const std::vector<float> outputs = process_stream(blocks);
-    check(outputs.size() == reference.size(), "partition length", __LINE__);
+    CHECK_MSG(outputs.size() == reference.size(), "partition length");
     for (std::size_t i = 0; i < reference.size(); ++i) {
-      check(outputs[i] == reference[i], "bit-identical partition output", __LINE__);
+      CHECK_MSG(outputs[i] == reference[i], "bit-identical partition output");
     }
   }
 }
@@ -535,10 +508,5 @@ int main() {
   schroeder_allpass_time_varying_gain_matches_recurrence();
   allpass_time_varying_bounds_and_decay();
   allpass_block_partition_is_exact();
-  if (failures != 0) {
-    std::fprintf(stderr, "%d failure(s)\n", failures);
-    return 1;
-  }
-  std::puts("dsp allpass tests passed");
-  return 0;
+  return finish("allpass");
 }

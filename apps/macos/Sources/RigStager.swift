@@ -25,13 +25,10 @@ final class RigStager {
     let postFX: PedalCatalog.StagedBoard
     let globals: GlobalControlSettings
     let unavailable: UnavailableSettings
-    /// Information for the user: modules moved to Special FX, missing files, and installed
+    /// Information for the user: missing files, and installed
     /// modules whose version differs from the one that saved their settings (which still load,
     /// since the module's state interface accepted their schema).
     let notices: [String]
-    /// Moving modules to Special FX changed what the preset processes; its original file should
-    /// be preserved before the load commits.
-    let relocationLossy: Bool
     /// The single audio request replacing every module section and the global controls.
     let request: [String: Any]
   }
@@ -131,12 +128,9 @@ final class RigStager {
   /// not mention take their default settings.
   func stageRig(_ rig: RigSnapshot, globals: GlobalControlSettings) throws -> StagedRig {
     try rig.validate()
-    let (rig, relocation) = SpecialFXRelocation.relocate(
-      rig,
-      special: specialFX.modules.map { .init(id: $0.id, name: $0.name, placement: $0.placement) })
     var settings: [(module: LoadedModule, settings: StagedModuleSettings)] = []
     var unavailable = UnavailableSettings()
-    var notices = relocation.notices
+    var notices: [String] = []
 
     let savedAmps = try index(rig.amp.amps, \.module.id, "amp")
     var ampSettings: [String: StagedModuleSettings] = [:]
@@ -219,25 +213,20 @@ final class RigStager {
       settings: settings, ampIndex: ampIndex, cabinetSelection: cabinetSelection,
       specialFXShown: specialFXShown, specialFXActive: specialFXActive, preFX: preBoard,
       postFX: postBoard, globals: nextGlobals, unavailable: unavailable, notices: notices,
-      relocationLossy: relocation.lossy, request: request)
+      request: request)
   }
 
   /// Loads `rig` as one change: the audio side receives every section and the global controls
   /// in one request, and only once it accepts them do the catalogs, editors and controls change.
   /// On failure the previous rig stays shown and audible.
-  /// `beforeCommit` runs after staging and before anything changes; throwing cancels the load.
   /// Returns the staged notices.
   ///
   /// If the controls cannot take the settings after the audio side accepted them, both are
   /// returned to the previous rig. If that also fails, `error` reports it, running audio stops
   /// so it cannot keep playing settings the controls do not show, and the thrown error says so.
   @discardableResult
-  func applyRig(
-    _ rig: RigSnapshot, globals: GlobalControlSettings,
-    beforeCommit: ((StagedRig) throws -> Void)? = nil
-  ) throws -> [String] {
+  func applyRig(_ rig: RigSnapshot, globals: GlobalControlSettings) throws -> [String] {
     let staged = try stageRig(rig, globals: globals)
-    try beforeCommit?(staged)
     let previous = try staged.settings.map { entry in
       let snapshot = try entry.module.snapshot()
       return (

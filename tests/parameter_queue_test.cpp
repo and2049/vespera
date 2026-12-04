@@ -1,58 +1,27 @@
 #include <vespera/parameter_queue.hpp>
 
+#include "support/allocation_counter.hpp"
+#include "support/check.hpp"
+
 #include <atomic>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <memory>
-#include <new>
 #include <thread>
 #include <utility>
 #include <vector>
 
 namespace {
 
-std::atomic<bool> counting_allocations{false};
-std::atomic<uint64_t> allocation_count{0};
-
-}
-
-void *operator new(std::size_t size) {
-  if (counting_allocations.load(std::memory_order_relaxed)) {
-    allocation_count.fetch_add(1, std::memory_order_relaxed);
-  }
-  if (void *memory = std::malloc(size == 0 ? 1 : size)) {
-    return memory;
-  }
-  throw std::bad_alloc();
-}
-
-void *operator new[](std::size_t size) { return operator new(size); }
-void operator delete(void *memory) noexcept { std::free(memory); }
-void operator delete[](void *memory) noexcept { std::free(memory); }
-void operator delete(void *memory, std::size_t) noexcept { std::free(memory); }
-void operator delete[](void *memory, std::size_t) noexcept { std::free(memory); }
-
-namespace {
+using test_support::allocation_count;
+using test_support::counting_allocations;
 
 using vespera::Event;
 using vespera::ParameterQueue;
 using vespera::ParameterToken;
 using Push = ParameterQueue::PushResult;
-
-int failures = 0;
-const char *current_test = "";
-
-#define CHECK(condition)                                                                           \
-  do {                                                                                             \
-    if (!(condition)) {                                                                            \
-      std::fprintf(stderr, "%s:%d: %s: CHECK(%s) failed\n", __FILE__, __LINE__, current_test,      \
-                   #condition);                                                                    \
-      ++failures;                                                                                  \
-    }                                                                                              \
-  } while (false)
 
 std::unique_ptr<ParameterQueue> make_queue(uint64_t graph_generation = 7) {
   auto queue = std::make_unique<ParameterQueue>();
@@ -421,28 +390,20 @@ void test_two_thread_stress() {
 }
 
 int main() {
-  const std::pair<const char *, std::function<void()>> tests[] = {
-      {"tokens", test_tokens},
-      {"immediate_and_offsets", test_immediate_and_offsets},
-      {"future_does_not_block_later_requests", test_future_does_not_block_later_requests},
-      {"equal_positions_keep_acceptance_order", test_equal_positions_keep_acceptance_order},
-      {"late_and_block_end", test_late_and_block_end},
-      {"empty_block_preserves_requests", test_empty_block_preserves_requests},
-      {"capacity_counts_pending_and_transit", test_capacity_counts_pending_and_transit},
-      {"invalidation_drops_pending_and_transit", test_invalidation_drops_pending_and_transit},
-      {"no_allocations", test_no_allocations},
-      {"graph_activation", test_graph_activation},
-      {"concurrent_graph_activation", test_concurrent_graph_activation},
-      {"two_thread_stress", test_two_thread_stress},
-  };
-  for (const auto &[name, test] : tests) {
-    current_test = name;
-    test();
-  }
-  if (failures != 0) {
-    std::fprintf(stderr, "%d check(s) failed\n", failures);
-    return 1;
-  }
-  std::printf("all parameter queue tests passed\n");
-  return 0;
+  return test_support::run_tests(
+      "parameter queue",
+      {
+          {"tokens", test_tokens},
+          {"immediate_and_offsets", test_immediate_and_offsets},
+          {"future_does_not_block_later_requests", test_future_does_not_block_later_requests},
+          {"equal_positions_keep_acceptance_order", test_equal_positions_keep_acceptance_order},
+          {"late_and_block_end", test_late_and_block_end},
+          {"empty_block_preserves_requests", test_empty_block_preserves_requests},
+          {"capacity_counts_pending_and_transit", test_capacity_counts_pending_and_transit},
+          {"invalidation_drops_pending_and_transit", test_invalidation_drops_pending_and_transit},
+          {"no_allocations", test_no_allocations},
+          {"graph_activation", test_graph_activation},
+          {"concurrent_graph_activation", test_concurrent_graph_activation},
+          {"two_thread_stress", test_two_thread_stress},
+      });
 }

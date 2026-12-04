@@ -2,6 +2,9 @@
 
 #include "fixtures/probe_control.h"
 #include "fixtures/state_control.h"
+#include "support/check.hpp"
+#include "support/fixture_control.hpp"
+#include "support/graph_buffers.hpp"
 
 #include <dlfcn.h>
 #include <unistd.h>
@@ -21,6 +24,8 @@
 namespace {
 
 namespace fs = std::filesystem;
+using test_support::current_test;
+using test_support::throws;
 using vespera::Block;
 using vespera::Event;
 using vespera::Format;
@@ -32,36 +37,6 @@ using vespera::NodeId;
 using vespera::Preset;
 using vespera::PresetIssue;
 using vespera::PresetNode;
-
-int failures = 0;
-const char *current_test = "";
-
-#define CHECK(condition)                                                                           \
-  do {                                                                                             \
-    if (!(condition)) {                                                                            \
-      std::fprintf(stderr, "%s:%d: [%s] check failed: %s\n", __FILE__, __LINE__, current_test,     \
-                   #condition);                                                                    \
-      ++failures;                                                                                  \
-    }                                                                                              \
-  } while (0)
-
-template <typename Exception>
-bool throws(const std::function<void()> &action, const std::string &fragment = {}) {
-  try {
-    action();
-  } catch (const Exception &error) {
-    if (std::string(error.what()).find(fragment) != std::string::npos) {
-      return true;
-    }
-    std::fprintf(stderr, "[%s] message lacks '%s': %s\n", current_test, fragment.c_str(),
-                 error.what());
-    return false;
-  } catch (const std::exception &error) {
-    std::fprintf(stderr, "[%s] unexpected exception type: %s\n", current_test, error.what());
-    return false;
-  }
-  return false;
-}
 
 struct Paths {
   fs::path gain;
@@ -79,26 +54,12 @@ void *keep_resident(const fs::path &path) { return dlopen(path.c_str(), RTLD_NOW
 
 void reset_controls() {
   CHECK(state->live_instances == 0);
-  CHECK(probe->live_instances == 0);
   std::memset(state, 0, sizeof(*state));
-  std::memset(probe, 0, sizeof(*probe));
-  probe->fail_prepare_instance = -1;
-  probe->fault_instance = -1;
+  test_support::reset_probe(*probe);
 }
 
-struct Buffers {
-  Buffers(uint32_t channels, uint32_t frames)
-      : input(channels, std::vector<float>(frames)), output(channels, std::vector<float>(frames)) {
-    for (uint32_t c = 0; c < channels; ++c) {
-      in_ptrs.push_back(input[c].data());
-      out_ptrs.push_back(output[c].data());
-    }
-  }
-
-  Block block(uint32_t frames) const {
-    return Block{
-        in_ptrs.data(), out_ptrs.data(), static_cast<uint32_t>(in_ptrs.size()), frames, 0, 0};
-  }
+struct Buffers : test_support::GraphBuffers {
+  using GraphBuffers::GraphBuffers;
 
   void fill(float left, float right) {
     std::fill(input[0].begin(), input[0].end(), left);
@@ -113,11 +74,6 @@ struct Buffers {
     }
     return true;
   }
-
-  std::vector<std::vector<float>> input;
-  std::vector<std::vector<float>> output;
-  std::vector<const float *> in_ptrs;
-  std::vector<float *> out_ptrs;
 };
 
 Event event(NodeId node, uint32_t parameter, float value) {
@@ -960,22 +916,6 @@ void test_unicode_strings(const Paths &paths) {
       "not in the module catalog"));
 }
 
-void *open_control(const fs::path &path, const char *symbol, void **control) {
-  void *library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-  if (library == nullptr) {
-    std::fprintf(stderr, "cannot open %s: %s\n", path.c_str(), dlerror());
-    return nullptr;
-  }
-  using fn = void *(*)();
-  const auto entry = reinterpret_cast<fn>(dlsym(library, symbol));
-  if (entry == nullptr) {
-    std::fprintf(stderr, "%s lacks %s\n", path.c_str(), symbol);
-    return nullptr;
-  }
-  *control = entry();
-  return library;
-}
-
 }
 
 int main(int argc, char **argv) {
@@ -989,14 +929,11 @@ int main(int argc, char **argv) {
   fs::remove_all(paths.temp);
   fs::create_directories(paths.temp);
 
-  void *state_control_ptr = nullptr;
-  void *probe_control_ptr = nullptr;
-  if (open_control(paths.state, STATE_CONTROL_SYMBOL, &state_control_ptr) == nullptr ||
-      open_control(paths.probe, PROBE_CONTROL_SYMBOL, &probe_control_ptr) == nullptr) {
+  state = test_support::open_control<state_control>(paths.state, STATE_CONTROL_SYMBOL);
+  probe = test_support::open_control<probe_control>(paths.probe, PROBE_CONTROL_SYMBOL);
+  if (state == nullptr || probe == nullptr) {
     return 2;
   }
-  state = static_cast<state_control *>(state_control_ptr);
-  probe = static_cast<probe_control *>(probe_control_ptr);
   reset_controls();
 
   const std::function<void(const Paths &)> tests[] = {
@@ -1019,20 +956,10 @@ int main(int argc, char **argv) {
       test_unicode_strings,
   };
   for (const auto &test : tests) {
-    try {
-      test(paths);
-    } catch (const std::exception &error) {
-      std::fprintf(stderr, "[%s] unexpected exception: %s\n", current_test, error.what());
-      ++failures;
-    }
+    test_support::guard([&] { test(paths); });
     reset_controls();
   }
 
   fs::remove_all(paths.temp);
-  if (failures != 0) {
-    std::fprintf(stderr, "%d check(s) failed\n", failures);
-    return 1;
-  }
-  std::puts("state tests passed");
-  return 0;
+  return test_support::summary("state");
 }

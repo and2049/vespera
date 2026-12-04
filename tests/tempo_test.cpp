@@ -9,12 +9,10 @@
 #include <vespera/kit/module.hpp>
 #include <vespera/tempo.hpp>
 
+#include "support/check.hpp"
+
 namespace {
-void check(bool ok, std::source_location where = std::source_location::current()) {
-  if (!ok) {
-    throw std::runtime_error("Tempo check failed at " + std::to_string(where.line()));
-  }
-}
+using test_support::check;
 
 struct Gain {
   static constexpr const char *id = "test.untimed";

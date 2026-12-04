@@ -35,17 +35,9 @@ actor FileLibrary {
   static let maximumLibraryBytes: UInt64 = 1024 * 1024 * 1024
   static let maximumEntries = 1024
   let root: URL
-  private let capacityBytes: UInt64
-  private let capacityEntries: Int
 
-  init(
-    root: URL = FileLibrary.defaultRoot,
-    capacityBytes: UInt64 = FileLibrary.maximumLibraryBytes,
-    capacityEntries: Int = FileLibrary.maximumEntries
-  ) {
+  init(root: URL = FileLibrary.defaultRoot) {
     self.root = root.standardizedFileURL
-    self.capacityBytes = min(capacityBytes, Self.maximumLibraryBytes)
-    self.capacityEntries = max(0, min(capacityEntries, Self.maximumEntries))
   }
 
   nonisolated static var defaultRoot: URL {
@@ -161,8 +153,8 @@ actor FileLibrary {
       flock(lock, LOCK_EX) == 0
     else { throw AmpError.message("Cannot lock the managed file library") }
     defer { flock(lock, LOCK_UN) }
-    let entries = try Self.boundedEntries(in: root, limit: capacityEntries)
-    guard entries.count <= capacityEntries else {
+    let entries = try Self.boundedEntries(in: root, limit: Self.maximumEntries)
+    guard entries.count <= Self.maximumEntries else {
       throw AmpError.message("The managed file library is full")
     }
     var total: UInt64 = 0
@@ -172,7 +164,7 @@ actor FileLibrary {
       ])
       guard info.isRegularFile == true, info.isSymbolicLink != true,
         let count = info.fileSize, count >= 0,
-        UInt64(count) <= capacityBytes - min(total, capacityBytes)
+        UInt64(count) <= Self.maximumLibraryBytes - min(total, Self.maximumLibraryBytes)
       else { throw AmpError.message("The managed file library is invalid or full") }
       total += UInt64(count)
     }
@@ -193,7 +185,7 @@ actor FileLibrary {
       let existing = try? read(destination, limit: slot.maximumBytes)
       if existing?.0 != used || existing?.1 != digest {
         let oldSize = try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        guard used <= capacityBytes - (total - min(total, UInt64(max(0, oldSize))))
+        guard used <= Self.maximumLibraryBytes - (total - min(total, UInt64(max(0, oldSize))))
         else {
           throw AmpError.message("The managed file library is full")
         }
@@ -203,7 +195,7 @@ actor FileLibrary {
         }
       }
     } else {
-      guard entries.count < capacityEntries, used <= capacityBytes - total else {
+      guard entries.count < Self.maximumEntries, used <= Self.maximumLibraryBytes - total else {
         throw AmpError.message("The managed file library is full (1 GiB / 1024 files)")
       }
       try output.synchronize()

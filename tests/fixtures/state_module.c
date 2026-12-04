@@ -262,8 +262,8 @@ vespera_module_parameter_entry(uint32_t host_parameter_abi_version) {
   if (host_parameter_abi_version != VS_MODULE_PARAMETER_ABI_VERSION) {
     return NULL;
   }
-  vs_module_parameter_api *api = &parameter_storage.api;
-  *api = (vs_module_parameter_api){
+  vs_module_parameter_api *parameter_api = &parameter_storage.api;
+  *parameter_api = (vs_module_parameter_api){
       .struct_size = sizeof(vs_module_parameter_api),
       .abi_version = VS_MODULE_PARAMETER_ABI_VERSION,
       .get_value = state_get_value,
@@ -274,21 +274,21 @@ vespera_module_parameter_entry(uint32_t host_parameter_abi_version) {
   case STATE_PARAMETERS_DECLINE:
     return NULL;
   case STATE_PARAMETERS_SMALL_STRUCT:
-    api->struct_size = sizeof(vs_module_parameter_api) - sizeof(void *);
+    parameter_api->struct_size = sizeof(vs_module_parameter_api) - sizeof(void *);
     break;
   case STATE_PARAMETERS_WRONG_ABI:
-    api->abi_version = VS_MODULE_PARAMETER_ABI_VERSION + 1u;
+    parameter_api->abi_version = VS_MODULE_PARAMETER_ABI_VERSION + 1u;
     break;
   case STATE_PARAMETERS_NULL_GET:
-    api->get_value = NULL;
+    parameter_api->get_value = NULL;
     break;
   case STATE_PARAMETERS_EXTENDED_STRUCT:
-    api->struct_size = sizeof(parameter_storage);
+    parameter_api->struct_size = sizeof(parameter_storage);
     break;
   default:
     break;
   }
-  return api;
+  return parameter_api;
 }
 
 VS_MODULE_EXPORT const vs_module_state_api *

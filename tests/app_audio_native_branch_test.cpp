@@ -1,5 +1,8 @@
+#include "app_audio_client.hpp"
 #include "fake_audio_engine.h"
 #include "fixtures/native_branch_control.hpp"
+#include "support/check.hpp"
+#include "support/virtual_midi_source.hpp"
 
 #include <array>
 #include <chrono>
@@ -17,13 +20,10 @@
 
 #ifdef __APPLE__
 #include <CoreMIDI/CoreMIDI.h>
-#include <mach/mach_time.h>
 #endif
 
 namespace {
 using Json = nlohmann::json;
-using Clock = std::chrono::steady_clock;
-using namespace std::chrono_literals;
 using namespace native_fixture;
 
 constexpr auto branch_slot = "specialFX.a-branch";
@@ -34,23 +34,11 @@ float post_output(float amount) {
   return 1.5f * ((1 - amount) * main_output + amount * wet_output);
 }
 
-void check(bool value, std::source_location at = std::source_location::current()) {
-  if (!value) {
-    throw std::runtime_error("bridge native branch check failed at line " +
-                             std::to_string(at.line()));
-  }
-}
+using test_support::check;
+using test_support::eventually;
 
 void near(float actual, float expected, std::source_location at = std::source_location::current()) {
   check(std::abs(actual - expected) < 1e-6f, at);
-}
-
-template <class Predicate> void eventually(Predicate ready) {
-  const auto deadline = Clock::now() + 5s;
-  while (!ready()) {
-    check(Clock::now() < deadline);
-    std::this_thread::sleep_for(1ms);
-  }
 }
 
 struct Fixture {
@@ -65,39 +53,6 @@ struct Fixture {
   Control *control = nullptr;
 };
 
-#ifdef __APPLE__
-struct MidiSource {
-  MIDIClientRef client = 0;
-  MIDIEndpointRef source = 0;
-  SInt32 id = 0;
-  MidiSource() {
-    const auto result =
-        MIDIClientCreate(CFSTR("vespera native branch test"), nullptr, nullptr, &client);
-    if (result != noErr) {
-      throw std::runtime_error("MIDIClientCreate failed with OSStatus " + std::to_string(result));
-    }
-    if (MIDISourceCreate(client, CFSTR("vespera native branch test source"), &source) != noErr ||
-        MIDIObjectGetIntegerProperty(source, kMIDIPropertyUniqueID, &id) != noErr) {
-      if (source) {
-        MIDIEndpointDispose(source);
-      }
-      MIDIClientDispose(client);
-      throw std::runtime_error("Could not create virtual MIDI source");
-    }
-  }
-  ~MidiSource() {
-    MIDIEndpointDispose(source);
-    MIDIClientDispose(client);
-  }
-  void note(bool on) const {
-    const uint8_t bytes[]{static_cast<uint8_t>(on ? 0x91 : 0x81), 64, 100};
-    MIDIPacketList packets{};
-    check(MIDIPacketListAdd(&packets, sizeof packets, MIDIPacketListInit(&packets),
-                            mach_absolute_time(), sizeof bytes, bytes) != nullptr);
-    check(MIDIReceived(source, &packets) == noErr);
-  }
-};
-#endif
 }
 
 int main(int argc, char **argv) {
@@ -107,7 +62,8 @@ int main(int argc, char **argv) {
   try {
     Fixture main(argv[1]), branch(argv[2]), post(argv[3]);
 #ifdef __APPLE__
-    MidiSource midi;
+    const test_support::VirtualMidiSource midi(CFSTR("vespera native branch test"),
+                                               CFSTR("vespera native branch test source"));
 #endif
     fake_ae::reset();
     const auto *api = vespera_app_audio_entry(1);
@@ -163,15 +119,7 @@ int main(int argc, char **argv) {
     };
     auto foreign = module(argv[4], "specialFX.c-foreign");
     foreign["placement"] = "after-post-fx";
-    const Json config{{"audio",
-                       {{"backend", "fake"},
-                        {"inputDevice", "input-device"},
-                        {"outputDevice", "output-device"},
-                        {"inputChannels", {0}},
-                        {"outputChannels", {0, 1}},
-                        {"sampleRate", 48000},
-                        {"bufferSize", 128},
-                        {"monitor", true}}},
+    const Json config{{"audio", bridge_test::fake_audio()},
                       {"globals", Json::object()},
                       {"amp", module(argv[1], "amp")}};
     auto configured = [&](const Json &specials) {
@@ -248,9 +196,9 @@ int main(int argc, char **argv) {
     check_midi_setting(mixed);
 #ifdef __APPLE__
     auto check_notes = [&](float base) {
-      midi.note(true);
+      midi.send({0x91, 64, 100});
       eventually([&] { return std::abs(block() - (base + .5f)) < 1e-6f; });
-      midi.note(false);
+      midi.send({0x81, 64, 100});
       eventually([&] { return std::abs(block() - base) < 1e-6f; });
     };
     check_notes(post_output(.25f));

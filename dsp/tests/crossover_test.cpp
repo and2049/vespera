@@ -1,74 +1,27 @@
 #include <vespera/dsp/crossover.hpp>
 
+#include "support.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstddef>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <limits>
 #include <numbers>
 #include <span>
-#include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace {
 
+using namespace test_support;
 using vespera::dsp::BiquadCascade;
 using vespera::dsp::BiquadCoefficients;
 using vespera::dsp::LinkwitzRileyCrossover;
 using Output = LinkwitzRileyCrossover::Output;
 
-int failures = 0;
-const char *current_test = "";
-
-#define CHECK(condition)                                                                           \
-  do {                                                                                             \
-    if (!(condition)) {                                                                            \
-      std::fprintf(stderr, "%s:%d: %s: CHECK(%s) failed\n", __FILE__, __LINE__, current_test,      \
-                   #condition);                                                                    \
-      ++failures;                                                                                  \
-    }                                                                                              \
-  } while (false)
-
-#define CHECK_NEAR(actual, expected, tolerance)                                                    \
-  do {                                                                                             \
-    const double check_actual = (actual);                                                          \
-    const double check_expected = (expected);                                                      \
-    if (!(std::abs(check_actual - check_expected) <= (tolerance))) {                               \
-      std::fprintf(stderr, "%s:%d: %s: %s = %.12g, expected %.12g +/- %g\n", __FILE__, __LINE__,   \
-                   current_test, #actual, check_actual, check_expected,                            \
-                   static_cast<double>(tolerance));                                                \
-      ++failures;                                                                                  \
-    }                                                                                              \
-  } while (false)
-
-template <typename Function> bool throws_invalid(Function &&function) {
-  try {
-    function();
-  } catch (const std::invalid_argument &) {
-    return true;
-  } catch (...) {
-    return false;
-  }
-  return false;
-}
-
-constexpr double nan = std::numeric_limits<double>::quiet_NaN();
-constexpr double inf = std::numeric_limits<double>::infinity();
 constexpr double section_q = 0.7071067811865476;
-
-std::vector<double> noise(std::size_t count, std::uint32_t seed) {
-  std::vector<double> result(count);
-  std::uint32_t state = seed;
-  for (double &sample : result) {
-    state = state * 1664525u + 1013904223u;
-    sample = static_cast<double>(state >> 8) / static_cast<double>(1u << 24) * 2.0 - 1.0;
-  }
-  return result;
-}
 
 struct Branches {
   std::vector<double> low;
@@ -84,15 +37,6 @@ Branches impulse_response(double sample_rate, double cutoff, std::size_t count) 
     result.high[i] = output.high;
   }
   return result;
-}
-
-std::complex<double> dtft(const std::vector<double> &signal, double normalized_frequency) {
-  std::complex<double> sum = 0.0;
-  for (std::size_t n = 0; n < signal.size(); ++n) {
-    sum += signal[n] *
-           std::polar(1.0, -2.0 * std::numbers::pi * normalized_frequency * static_cast<double>(n));
-  }
-  return sum;
 }
 
 // Independent analytic model. Each RBJ biquad section at (fs, fc, 1/sqrt(2)) is exactly the
@@ -137,12 +81,12 @@ std::complex<double> coherent_tone(std::span<const double> signal, double sample
 void test_rejects_invalid_controls() {
   CHECK(throws_invalid([] { LinkwitzRileyCrossover c(7999.0, 100.0); }));
   CHECK(throws_invalid([] { LinkwitzRileyCrossover c(768001.0, 100.0); }));
-  CHECK(throws_invalid([] { LinkwitzRileyCrossover c(nan, 100.0); }));
+  CHECK(throws_invalid([] { LinkwitzRileyCrossover c(qnan, 100.0); }));
   CHECK(throws_invalid([] { LinkwitzRileyCrossover c(48000.0, 0.0); }));
   CHECK(throws_invalid([] { LinkwitzRileyCrossover c(48000.0, -1.0); }));
   CHECK(throws_invalid([] { LinkwitzRileyCrossover c(48000.0, 24000.0); }));
   CHECK(throws_invalid([] { LinkwitzRileyCrossover c(48000.0, inf); }));
-  CHECK(throws_invalid([] { LinkwitzRileyCrossover c(48000.0, nan); }));
+  CHECK(throws_invalid([] { LinkwitzRileyCrossover c(48000.0, qnan); }));
   CHECK(throws_invalid([] { LinkwitzRileyCrossover c(48000.0, 48000.0 * 0.4901); }));
   CHECK(throws_invalid([] { LinkwitzRileyCrossover c(48000.0, 48000.0 * 0.99e-5); }));
   CHECK(!throws_invalid([] { LinkwitzRileyCrossover c(48000.0, 48000.0 * 0.49); }));
@@ -386,7 +330,7 @@ void test_reset_clears_history() {
   }
 
   for (std::size_t i = 0; i < 4; ++i) {
-    (void)crossover.process(nan);
+    (void)crossover.process(qnan);
   }
   CHECK(std::isnan(crossover.process(0.0).low));
   crossover.reset();
@@ -433,13 +377,7 @@ int main() {
       {"stream_position_partition_invariance", test_stream_position_partition_invariance},
   };
   for (const auto &[name, test] : tests) {
-    current_test = name;
-    test();
+    run(name, test);
   }
-  if (failures != 0) {
-    std::fprintf(stderr, "%d failure(s)\n", failures);
-    return 1;
-  }
-  std::puts("all DSP crossover tests passed");
-  return 0;
+  return finish("crossover");
 }

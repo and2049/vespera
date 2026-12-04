@@ -153,13 +153,10 @@ struct VesperaWindow: View {
   @ObservedObject private var amps: AmpCatalog
   @State private var selectedTab: ModuleTab = .amp
 
-  init(
-    audio: AudioController, presets: PresetController, updates: AppUpdater, tab: ModuleTab = .amp
-  ) {
+  init(audio: AudioController, presets: PresetController, updates: AppUpdater) {
     self.audio = audio
     self.presets = presets
     self.updates = updates
-    _selectedTab = State(initialValue: tab)
     self.cabinets = audio.cabinets
     self.amps = audio.amps
   }
@@ -224,7 +221,7 @@ struct VesperaWindow: View {
       } else if selectedTab == .cabinet {
         CabinetPage(catalog: cabinets)
       } else if selectedTab == .specialFX {
-        SpecialFXPage(catalog: audio.specialFX, audio: audio)
+        SpecialFXPage(catalog: audio.specialFX)
       } else if selectedTab == .eq {
         AmpCarousel(catalog: audio.amps, showsEqualizer: true)
       } else {

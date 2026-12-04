@@ -18,37 +18,104 @@ struct CarouselControlIcon: View {
   }
 }
 
-struct BrowsableCarousel: View {
+/// The module selection row shared by the amp, cabinet and Special FX pages: a fixed-width icon
+/// track with a browse menu, optionally flanked by a pair of page controls.
+struct BrowsableCarousel<Leading: View, Trailing: View>: View {
   let modules: [LoadedModule]
   let selectedIndex: Int
   let label: String
   let browseTitle: String
   var disabledHint: String?
+  var marked: Set<String> = []
   @Binding var expanded: String?
   let onSelect: (Int) -> Void
+  private let flanked: Bool
+  private let leading: Leading
+  private let trailing: Trailing
+
+  init(
+    modules: [LoadedModule], selectedIndex: Int, label: String, browseTitle: String,
+    disabledHint: String? = nil, marked: Set<String> = [], expanded: Binding<String?>,
+    onSelect: @escaping (Int) -> Void, @ViewBuilder leading: () -> Leading,
+    @ViewBuilder trailing: () -> Trailing
+  ) {
+    self.modules = modules
+    self.selectedIndex = selectedIndex
+    self.label = label
+    self.browseTitle = browseTitle
+    self.disabledHint = disabledHint
+    self.marked = marked
+    _expanded = expanded
+    self.onSelect = onSelect
+    flanked = true
+    self.leading = leading()
+    self.trailing = trailing()
+  }
 
   var body: some View {
     let spacing: CGFloat = 4
-    HStack(spacing: spacing) {
-      ModuleCarousel(
-        modules: modules, selectedIndex: selectedIndex, label: label, enabled: disabledHint == nil,
-        capturesScroll: false, width: 400, onSelect: onSelect)
-      SettingsDropdown(
-        title: browseTitle,
-        options: modules.map { SettingsOption(id: $0.id, title: $0.name, group: $0.pluginFamily) },
-        selection: Binding(
-          get: { modules.indices.contains(selectedIndex) ? modules[selectedIndex].id : "" },
-          set: { id in
-            guard disabledHint == nil, let index = modules.firstIndex(where: { $0.id == id }),
-              index != selectedIndex
-            else { return }
-            onSelect(index)
-          }),
-        expanded: $expanded, browse: true, helpText: disabledHint ?? browseTitle
-      )
-      .disabled(disabledHint != nil)
+    HStack(spacing: 12) {
+      if flanked { leading }
+      HStack(spacing: spacing) {
+        ModuleCarousel(
+          modules: modules, selectedIndex: selectedIndex, label: label,
+          enabled: disabledHint == nil, marked: marked, onSelect: onSelect)
+        SettingsDropdown(
+          title: browseTitle,
+          options: modules.map {
+            SettingsOption(id: $0.id, title: $0.name, group: $0.pluginFamily)
+          },
+          selection: Binding(
+            get: { modules.indices.contains(selectedIndex) ? modules[selectedIndex].id : "" },
+            set: { id in
+              guard disabledHint == nil, let index = modules.firstIndex(where: { $0.id == id }),
+                index != selectedIndex
+              else { return }
+              onSelect(index)
+            }),
+          expanded: $expanded, browse: true, helpText: disabledHint ?? browseTitle
+        )
+        .disabled(disabledHint != nil)
+      }
+      .padding(.leading, spacing + CarouselControlIcon.hitSize)
+      if flanked { trailing }
     }
-    .padding(.leading, spacing + CarouselControlIcon.hitSize)
+    .padding(.bottom, 4)
+  }
+}
+
+extension BrowsableCarousel where Leading == EmptyView, Trailing == EmptyView {
+  init(
+    modules: [LoadedModule], selectedIndex: Int, label: String, browseTitle: String,
+    disabledHint: String? = nil, marked: Set<String> = [], expanded: Binding<String?>,
+    onSelect: @escaping (Int) -> Void
+  ) {
+    self.modules = modules
+    self.selectedIndex = selectedIndex
+    self.label = label
+    self.browseTitle = browseTitle
+    self.disabledHint = disabledHint
+    self.marked = marked
+    _expanded = expanded
+    self.onSelect = onSelect
+    flanked = false
+    leading = EmptyView()
+    trailing = EmptyView()
+  }
+}
+
+extension View {
+  /// Steps a carousel from horizontal swipes anywhere over this view.
+  func carouselSwipe(
+    count: Int, selectedIndex: Int, enabled: Bool, onSelect: @escaping (Int) -> Void
+  ) -> some View {
+    background {
+      if enabled {
+        CarouselScrollInput(
+          onStep: CarouselNavigation(count: count, selectedIndex: selectedIndex, onSelect: onSelect)
+            .step)
+      }
+    }
   }
 }
 
@@ -146,13 +213,13 @@ struct CarouselScrollInput: NSViewRepresentable {
 
 struct ModuleCarousel: View {
   static let iconSide: CGFloat = 48
+  static let trackWidth: CGFloat = 400
+  static let iconSpacing: CGFloat = 82
 
   let modules: [LoadedModule]
   let selectedIndex: Int
   let label: String
   var enabled = true
-  var capturesScroll = true
-  var width: CGFloat = 536
   /// IDs of modules marked with a dot beneath their icon, such as those processing.
   var marked: Set<String> = []
   let onSelect: (Int) -> Void
@@ -194,7 +261,7 @@ struct ModuleCarousel: View {
             .foregroundStyle(Theme.primary)
             .frame(width: Self.iconSide, height: Self.iconSide)
             .opacity(offset == 0 || hoveredID == module.id ? 1 : abs(offset) == 1 ? 0.6 : 0.4)
-            .frame(width: 96 * min(1, width / 536), height: 80)
+            .frame(width: Self.iconSpacing - 10, height: 80)
             .overlay(alignment: .bottom) {
               if marked.contains(module.id) {
                 Circle().fill(Theme.fill)
@@ -214,17 +281,13 @@ struct ModuleCarousel: View {
         .accessibilityLabel(module.name)
         .accessibilityValue(marked.contains(module.id) ? "In signal chain" : "")
         .accessibilityAddTraits(offset == 0 ? [.isSelected] : [])
-        .offset(x: CGFloat(offset) * 110 * min(1, width / 536))
+        .offset(x: CGFloat(offset) * Self.iconSpacing)
         .opacity(abs(offset) <= 2 ? 1 : 0)
         .allowsHitTesting(abs(offset) <= 2)
         .accessibilityHidden(abs(offset) > 2)
       }
     }
-    .frame(width: width, height: 80)
-    .padding(.bottom, 4)
-    .background {
-      if capturesScroll { CarouselScrollInput(onStep: step) }
-    }
+    .frame(width: Self.trackWidth, height: 80)
     .accessibilityElement(children: .contain)
     .accessibilityLabel(label)
     .accessibilityValue(modules.indices.contains(selectedIndex) ? modules[selectedIndex].name : "")

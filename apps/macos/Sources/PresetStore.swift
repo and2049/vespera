@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 /// The managed preset library: one reserved Default document, named presets each in its own
@@ -34,17 +33,6 @@ struct PresetStore {
     directory.appendingPathComponent("Default").appendingPathExtension(RigPreset.fileExtension)
   }
   private var selectionURL: URL { directory.appendingPathComponent("selection.json") }
-  /// Original files of presets whose load changed what they process. Never listed or pruned.
-  var supersededDirectory: URL {
-    directory.appendingPathComponent("Superseded", isDirectory: true)
-  }
-
-  /// A preset as read, with the exact bytes of its file.
-  struct Document {
-    let preset: RigPreset
-    let data: Data
-  }
-
   func url(for id: UUID) -> URL {
     namedDirectory.appendingPathComponent(id.uuidString).appendingPathExtension(
       RigPreset.fileExtension)
@@ -88,15 +76,13 @@ struct PresetStore {
     }
   }
 
-  func loadDefault() throws -> RigPreset? { try loadDefaultDocument()?.preset }
-
-  func loadDefaultDocument() throws -> Document? {
+  func loadDefault() throws -> RigPreset? {
     guard FileManager.default.fileExists(atPath: defaultURL.path) else { return nil }
-    let document = try Self.document(defaultURL)
-    guard document.preset.name == Self.defaultName else {
+    let preset = try Self.read(defaultURL)
+    guard preset.name == Self.defaultName else {
       throw AmpError.message("\(defaultURL.lastPathComponent) is not the Default preset")
     }
-    return document
+    return preset
   }
 
   func saveDefault(_ rig: RigSnapshot) throws {
@@ -104,21 +90,6 @@ struct PresetStore {
   }
 
   func load(_ id: UUID) throws -> RigPreset { try Self.read(url(for: id)) }
-
-  func loadDocument(_ id: UUID) throws -> Document { try Self.document(url(for: id)) }
-
-  /// Keeps a copy of a preset file's original bytes in `supersededDirectory`, named by their
-  /// content, unless that copy already exists.
-  @discardableResult
-  func preserve(_ data: Data) throws -> URL {
-    let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    let url = supersededDirectory.appendingPathComponent(String(digest.prefix(16)))
-      .appendingPathExtension(RigPreset.fileExtension)
-    guard !FileManager.default.fileExists(atPath: url.path) else { return url }
-    try ensureDirectory(supersededDirectory)
-    try atomicWrite(data, to: url)
-    return url
-  }
 
   func save(_ preset: RigPreset, as id: UUID) throws {
     try write(preset, to: url(for: id))
@@ -151,10 +122,8 @@ struct PresetStore {
     let selection: Selection
   }
 
-  static func read(_ url: URL) throws -> RigPreset { try document(url).preset }
-
   /// Reads and validates a preset file, bounding its size before reading it.
-  static func document(_ url: URL) throws -> Document {
+  static func read(_ url: URL) throws -> RigPreset {
     let size: Int
     do {
       size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
@@ -168,7 +137,7 @@ struct PresetStore {
     do { data = try Data(contentsOf: url) } catch {
       throw AmpError.message("Cannot read \(url.path): \(error.localizedDescription)")
     }
-    do { return Document(preset: try RigPreset.decode(data), data: data) } catch {
+    do { return try RigPreset.decode(data) } catch {
       throw AmpError.message("\(url.lastPathComponent): \(error.localizedDescription)")
     }
   }

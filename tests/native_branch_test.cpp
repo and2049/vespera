@@ -2,6 +2,8 @@
 #include <vespera/runtime.hpp>
 
 #include "fixtures/native_branch_control.hpp"
+#include "support/allocation_counter.hpp"
+#include "support/check.hpp"
 
 #include <dlfcn.h>
 
@@ -9,43 +11,16 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace {
-bool watch_allocations = false;
-unsigned allocations = 0;
-}
-
-void *operator new(std::size_t size) {
-  if (watch_allocations) {
-    ++allocations;
-  }
-  if (void *p = std::malloc(size ? size : 1)) {
-    return p;
-  }
-  throw std::bad_alloc();
-}
-void *operator new[](std::size_t size) { return ::operator new(size); }
-void operator delete(void *p) noexcept { std::free(p); }
-void operator delete[](void *p) noexcept { std::free(p); }
-void operator delete(void *p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void *p, std::size_t) noexcept { std::free(p); }
-
-namespace {
 using namespace vespera;
 using namespace native_fixture;
-
-#define CHECK(...)                                                                                 \
-  do {                                                                                             \
-    if (!(__VA_ARGS__)) {                                                                          \
-      throw std::runtime_error("line " + std::to_string(__LINE__) + ": " #__VA_ARGS__);            \
-    }                                                                                              \
-  } while (false)
+using test_support::allocation_count;
+using test_support::counting_allocations;
 
 struct Fixture {
   const char *path;
@@ -53,9 +28,9 @@ struct Fixture {
   Control *control;
 
   explicit Fixture(const char *file) : path(file), handle(dlopen(file, RTLD_NOW | RTLD_LOCAL)) {
-    CHECK(handle);
+    REQUIRE(handle);
     auto entry = reinterpret_cast<Control *(*)()>(dlsym(handle, "native_branch_fixture_control"));
-    CHECK(entry);
+    REQUIRE(entry);
     control = entry();
   }
   ~Fixture() { dlclose(handle); }
@@ -92,7 +67,7 @@ template <class F> void rejects(F &&fn, std::string_view why) {
   try {
     fn();
   } catch (const std::exception &e) {
-    CHECK(std::string_view(e.what()).find(why) != std::string_view::npos);
+    REQUIRE(std::string_view(e.what()).find(why) != std::string_view::npos);
     return;
   }
   throw std::runtime_error("expected rejection: " + std::string(why));
@@ -107,11 +82,11 @@ struct Audio {
 
   vs_result process(Graph &graph, std::span<const Event> events = {}) {
     const auto original = input;
-    watch_allocations = true;
+    counting_allocations = true;
     const vs_result result = graph.process(block, events);
-    watch_allocations = false;
-    CHECK(input == original);
-    CHECK(allocations == 0);
+    counting_allocations = false;
+    REQUIRE(input == original);
+    REQUIRE(allocation_count == 0);
     return result;
   }
 };
@@ -124,7 +99,7 @@ void expect_audio(const Audio &audio, std::array<float, 8> mix_values, bool main
     const float dry = main ? x * x + 0.125f : x;
     const float wet = 2 * x - 0.25f;
     const float merged = dry + mix_values[i] * (wet - dry);
-    CHECK(std::fabs(audio.output[i] - (post ? merged + previous * 0.5f : merged)) < 2e-7f);
+    REQUIRE(std::fabs(audio.output[i] - (post ? merged + previous * 0.5f : merged)) < 2e-7f);
     previous = merged;
   }
 }
@@ -144,14 +119,14 @@ void native_audio(Fixtures &f) {
   const NodeId synth = ids[1];
   graph.set_parameter_value(synth, mix, 0.125f);
   graph.prepare(format);
-  CHECK(graph.processing_groups() == Groups{ids});
-  CHECK(graph.latency_frames() == 17 && graph.tail_frames() == 29);
-  CHECK(f.main.control->engine_prepares == 1 && f.branch.control->native_assignments == 1);
-  CHECK(f.branch.control->engine_prepares == 0 && f.branch.control->standalone_prepares == 0 &&
-        f.post.control->engine_prepares == 0 && f.post.control->standalone_prepares == 0);
-  CHECK(std::string_view(f.main.control->signature) ==
-        "native-branch/v1/index=1/fence=90:test.native.main,test.native.branch,test.native.post");
-  CHECK(f.main.control->cache_received == 0);
+  REQUIRE(graph.processing_groups() == Groups{ids});
+  REQUIRE(graph.latency_frames() == 17 && graph.tail_frames() == 29);
+  REQUIRE(f.main.control->engine_prepares == 1 && f.branch.control->native_assignments == 1);
+  REQUIRE(f.branch.control->engine_prepares == 0 && f.branch.control->standalone_prepares == 0 &&
+          f.post.control->engine_prepares == 0 && f.post.control->standalone_prepares == 0);
+  REQUIRE(std::string_view(f.main.control->signature) ==
+          "native-branch/v1/index=1/fence=90:test.native.main,test.native.branch,test.native.post");
+  REQUIRE(f.main.control->cache_received == 0);
   const auto generation = graph.generation();
   Audio audio;
   const Event events[] = {{synth, {mix, 2, 0.375f}},
@@ -159,56 +134,56 @@ void native_audio(Fixtures &f) {
                           {synth, {power, 4, 0}},
                           {synth, {power, 6, 1}},
                           {synth, {mix, 6, 0.875f}}};
-  CHECK(audio.process(graph, events) == VS_OK);
+  REQUIRE(audio.process(graph, events) == VS_OK);
   expect_audio(audio, {0.13f, 0.13f, 0.63f, 0.63f, 0, 0, 0.88f, 0.88f});
-  CHECK(f.main.control->processes == 1 && f.branch.control->processes == 0 &&
-        f.post.control->processes == 0 && f.branch.control->native_translations == 5);
-  CHECK(graph.generation() == generation && graph.parameter_value(synth, mix) == 0.88f);
+  REQUIRE(f.main.control->processes == 1 && f.branch.control->processes == 0 &&
+          f.post.control->processes == 0 && f.branch.control->native_translations == 5);
+  REQUIRE(graph.generation() == generation && graph.parameter_value(synth, mix) == 0.88f);
 
   graph.reset();
   const Event post_bypass{ids[2], {power, 0, 0}};
-  CHECK(audio.process(graph, {&post_bypass, 1}) == VS_OK);
+  REQUIRE(audio.process(graph, {&post_bypass, 1}) == VS_OK);
   expect_audio(audio, fixed_mix(0.88f), true, false);
-  CHECK(f.branch.control->native_translations == 5);
+  REQUIRE(f.branch.control->native_translations == 5);
   graph.set_parameter_value(ids[2], power, 1);
 
   graph.set_parameter_value(synth, mix, 0.375f);
   graph.set_parameter_value(synth, selector, 0.6f);
   graph.reset();
-  CHECK(audio.process(graph) == VS_OK);
+  REQUIRE(audio.process(graph) == VS_OK);
   expect_audio(audio, fixed_mix(0.38f));
-  CHECK(graph.parameter_value(synth, selector) == 1);
+  REQUIRE(graph.parameter_value(synth, selector) == 1);
   rejects([&] { graph.set_parameter_value(synth, selector, 0); }, "rejected parameter");
-  CHECK(graph.parameter_value(synth, selector) == 1);
+  REQUIRE(graph.parameter_value(synth, selector) == 1);
   f.main.control->fail_apply_once = true;
   rejects([&] { graph.set_parameter_value(synth, mix, 0.875f); }, "rejected parameter");
-  CHECK(graph.parameter_value(synth, mix) == 0.38f);
+  REQUIRE(graph.parameter_value(synth, mix) == 0.38f);
   graph.reset();
-  CHECK(audio.process(graph) == VS_OK);
+  REQUIRE(audio.process(graph) == VS_OK);
   expect_audio(audio, fixed_mix(0.38f));
 
   const auto preset = graph.capture_preset();
   graph.release();
-  CHECK(cache->idle() == 0 && f.main.control->releases == 1);
-  CHECK(graph.parameter_value(synth, mix) == 0.38f);
+  REQUIRE(cache->idle() == 0 && f.main.control->releases == 1);
+  REQUIRE(graph.parameter_value(synth, mix) == 0.38f);
   graph.set_sharing(false);
   graph.prepare(format);
-  CHECK(graph.processing_groups() == Groups{{ids[0]}, {ids[1]}, {ids[2]}});
-  CHECK(audio.process(graph) == VS_OK);
+  REQUIRE(graph.processing_groups() == Groups{{ids[0]}, {ids[1]}, {ids[2]}});
+  REQUIRE(audio.process(graph) == VS_OK);
   expect_audio(audio, fixed_mix(0.38f));
-  CHECK(f.branch.control->cache_received == 1);
+  REQUIRE(f.branch.control->cache_received == 1);
 
   ModuleCatalog catalog;
   for (const auto *module : {&f.main, &f.branch, &f.post}) {
     catalog.add(module->path);
   }
   auto restored = Graph::restore_preset(preset, catalog);
-  CHECK(restored->branch_nodes().empty());
+  REQUIRE(restored->branch_nodes().empty());
   restored->set_branch(synth, Branch{mix});
   restored->set_sharing(true);
   restored->prepare(format);
-  CHECK(restored->processing_groups() == Groups{ids});
-  CHECK(audio.process(*restored) == VS_OK);
+  REQUIRE(restored->processing_groups() == Groups{ids});
+  REQUIRE(audio.process(*restored) == VS_OK);
   expect_audio(audio, fixed_mix(0.38f));
 }
 
@@ -301,21 +276,21 @@ void eligibility(Fixtures &f) {
       }
       graph.prepare(format);
       if (test.native || order.size() == 1) {
-        CHECK(graph.processing_groups() == Groups{order});
+        REQUIRE(graph.processing_groups() == Groups{order});
       } else {
-        CHECK(graph.processing_groups() != Groups{order});
+        REQUIRE(graph.processing_groups() != Groups{order});
       }
-      CHECK(f.branch.control->native_assignments == (test.native ? 1u : 0u));
-      CHECK(graph.branch_nodes() == branches);
+      REQUIRE(f.branch.control->native_assignments == (test.native ? 1u : 0u));
+      REQUIRE(graph.branch_nodes() == branches);
       if (!test.native) {
         const auto groups = graph.processing_groups();
         for (const auto id : branches) {
-          CHECK(std::find(groups.begin(), groups.end(), IDs{id}) != groups.end());
+          REQUIRE(std::find(groups.begin(), groups.end(), IDs{id}) != groups.end());
         }
       }
       Audio audio;
-      CHECK(audio.process(graph) == VS_OK);
-      CHECK(audio.output == audio.input);
+      REQUIRE(audio.process(graph) == VS_OK);
+      REQUIRE(audio.output == audio.input);
     } catch (const std::exception &e) {
       throw std::runtime_error(std::string(test.name) + ": " + e.what());
     }
@@ -330,7 +305,7 @@ void failures(Fixtures &f) {
     f.branch.control->descriptor = fault;
     Graph graph;
     rejects([&] { graph.add_module(f.branch.path); }, "shared branch descriptor");
-    CHECK(graph.node_count() == 0);
+    REQUIRE(graph.node_count() == 0);
   }
   f.clear();
   f.branch.control->no_shared = true;
@@ -345,13 +320,14 @@ void failures(Fixtures &f) {
     f.branch.control->assignments = fault;
     f.main.control->fail_prepare = fault == Fault::none;
     rejects([&] { graph.prepare(format); }, "failed to prepare");
-    CHECK(graph.state() == GraphState::editing && graph.processing_groups().empty());
-    CHECK(f.branch.control->native_assignments == 1 && f.branch.control->standalone_prepares == 0);
-    CHECK(f.main.control->engine_prepares == (fault == Fault::none ? 1u : 0u));
+    REQUIRE(graph.state() == GraphState::editing && graph.processing_groups().empty());
+    REQUIRE(f.branch.control->native_assignments == 1 &&
+            f.branch.control->standalone_prepares == 0);
+    REQUIRE(f.main.control->engine_prepares == (fault == Fault::none ? 1u : 0u));
     f.branch.control->assignments = Fault::none;
     f.main.control->fail_prepare = false;
     graph.prepare(format);
-    CHECK(graph.processing_groups().size() == 1);
+    REQUIRE(graph.processing_groups().size() == 1);
   }
 
   for (const auto fault :
@@ -363,10 +339,10 @@ void failures(Fixtures &f) {
     f.branch.control->translation = fault;
     Audio audio;
     const Event event{ids[1], {mix, 3, 0.875f}};
-    CHECK(audio.process(graph, {&event, 1}) == VS_ERROR_PROCESS);
-    CHECK(graph.state() == GraphState::failed);
-    CHECK(audio.output == fixed_mix(0));
-    CHECK(f.main.control->processes == 0);
+    REQUIRE(audio.process(graph, {&event, 1}) == VS_ERROR_PROCESS);
+    REQUIRE(graph.state() == GraphState::failed);
+    REQUIRE(audio.output == fixed_mix(0));
+    REQUIRE(f.main.control->processes == 0);
   }
 }
 
@@ -380,10 +356,10 @@ void failed_candidate_preserves_previous(Fixtures &f) {
   Graph candidate;
   rig(candidate, f);
   rejects([&] { candidate.prepare(format); }, "failed to prepare");
-  CHECK(candidate.state() == GraphState::editing);
-  CHECK(active.processing_groups() == Groups{ids} && active.generation() == generation);
+  REQUIRE(candidate.state() == GraphState::editing);
+  REQUIRE(active.processing_groups() == Groups{ids} && active.generation() == generation);
   Audio audio;
-  CHECK(audio.process(active) == VS_OK);
+  REQUIRE(audio.process(active) == VS_OK);
   expect_audio(audio, fixed_mix(0.5f));
 }
 }

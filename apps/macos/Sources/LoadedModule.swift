@@ -20,10 +20,6 @@ final class LoadedModule: Identifiable {
   /// The order every catalog lists modules in: plugin family, then name, then ID; modules
   /// without a family sort by name.
   var familyOrderKey: (String, String, String) { (pluginFamily ?? name, name, id) }
-
-  static func orderedByFamily(_ lhs: LoadedModule, _ rhs: LoadedModule) -> Bool {
-    lhs.familyOrderKey < rhs.familyOrderKey
-  }
   let preferredViewSize: CGSize
   /// Pre and post FX board units the editor spans.
   let boardWidth: Int
@@ -64,8 +60,6 @@ final class LoadedModule: Identifiable {
   /// The parameter the module declares as its bypass (`VS_MODULE_BYPASS_PARAMETER`): values of at
   /// least 0.5 process, lower values bypass the module. Nil when the host must bypass it.
   let bypassParameter: UInt32?
-  let acceptsMIDI: Bool
-  let supportsServices: Bool
   /// How each declared parameter's values are shown, in descriptor order, from the module's
   /// parameter metadata when it exports some.
   let parameterDisplays: [VesperaParameterDisplay]
@@ -77,8 +71,6 @@ final class LoadedModule: Identifiable {
   let cabinetPanel: LoadedCabinetPanel?
   private var parameterAPI: UnsafePointer<vs_module_parameter_api>?
   private var stateAPI: UnsafePointer<vs_module_state_api>?
-  private enum State { case idle, prepared }
-  private var state = State.idle
 
   /// The display name a package's binary declares, read without creating a module instance, so
   /// listing installed modules never sets up their processing or the plugins they host.
@@ -128,9 +120,10 @@ final class LoadedModule: Identifiable {
     return api
   }
 
-  /// The capabilities a module declares, validated as the native runtime validates them.
-  private static func capabilities(of api: UnsafePointer<vs_module_api>, _ url: URL) throws
-    -> (bypassParameter: UInt32?, midi: Bool)
+  /// The bypass parameter among the capabilities a module declares, after validating them as the
+  /// native runtime validates them.
+  private static func bypassParameter(of api: UnsafePointer<vs_module_api>, _ url: URL) throws
+    -> UInt32?
   {
     let declared = api.pointee.capabilities
     let bypass = UInt32(VS_MODULE_BYPASS_PARAMETER)
@@ -142,7 +135,7 @@ final class LoadedModule: Identifiable {
       guard api.pointee.bypass_parameter == 0 else {
         throw AmpError.message("Invalid module: \(url.lastPathComponent)")
       }
-      return (nil, declared & UInt32(VS_MODULE_MIDI_INPUT) != 0)
+      return nil
     }
     let id = api.pointee.bypass_parameter
     let parameters = UnsafeBufferPointer(
@@ -152,7 +145,7 @@ final class LoadedModule: Identifiable {
         "\(url.lastPathComponent) names bypass parameter \(id), which is not a parameter "
           + "ranging from 0 to 1")
     }
-    return (id, declared & UInt32(VS_MODULE_MIDI_INPUT) != 0)
+    return id
   }
 
   /// Checks the parameters a module's routes name: a branch mix parameter ranges from 0 to 1, and
@@ -263,17 +256,17 @@ final class LoadedModule: Identifiable {
     }
   }
 
-  private static func hasServices(library: UnsafeMutableRawPointer, _ url: URL) throws -> Bool {
-    guard let symbol = dlsym(library, VS_MODULE_SERVICES_ENTRY_NAME) else { return false }
+  /// Rejects a module whose optional services descriptor is present but invalid.
+  private static func validateServices(library: UnsafeMutableRawPointer, _ url: URL) throws {
+    guard let symbol = dlsym(library, VS_MODULE_SERVICES_ENTRY_NAME) else { return }
     let entry = unsafeBitCast(symbol, to: vs_module_services_entry_fn.self)
-    guard let services = entry(UInt32(VS_MODULE_SERVICES_ABI_VERSION)) else { return false }
+    guard let services = entry(UInt32(VS_MODULE_SERVICES_ABI_VERSION)) else { return }
     guard services.pointee.struct_size >= MemoryLayout<vs_module_services_api>.size,
       services.pointee.abi_version == VS_MODULE_SERVICES_ABI_VERSION,
       services.pointee.attach != nil, services.pointee.status != nil
     else {
       throw AmpError.message("\(url.lastPathComponent): invalid services descriptor")
     }
-    return true
   }
 
   private static func fileSlots(library: UnsafeMutableRawPointer, _ url: URL) throws
@@ -358,15 +351,15 @@ final class LoadedModule: Identifiable {
         throw AmpError.message("Missing module entry: \(url.lastPathComponent)")
       }
       let api = try Self.moduleAPI(symbol, url)
-      let capabilities = try Self.capabilities(of: api, url)
+      let bypassParameter = try Self.bypassParameter(of: api, url)
       let displays = try Self.displays(of: api, library: library, url)
-      let services = try Self.hasServices(library: library, url)
+      try Self.validateServices(library: library, url)
       try Self.validate(
-        routing, api: api, displays: displays, bypass: capabilities.bypassParameter,
+        routing, api: api, displays: displays, bypass: bypassParameter,
         library: library, url)
       if let cabinetPanel {
         try Self.validate(
-          cabinetPanel.layout, api: api, displays: displays, bypass: capabilities.bypassParameter,
+          cabinetPanel.layout, api: api, displays: displays, bypass: bypassParameter,
           library: library, package: directory)
       }
       let fileSlots = try Self.fileSlots(library: library, url)
@@ -394,9 +387,7 @@ final class LoadedModule: Identifiable {
       self.name = String(cString: moduleName)
       self.version = api.pointee.version.map { String(cString: $0) } ?? ""
       self.abiVersion = api.pointee.abi_version
-      self.bypassParameter = capabilities.bypassParameter
-      self.acceptsMIDI = capabilities.midi
-      self.supportsServices = services
+      self.bypassParameter = bypassParameter
       self.fileSlots = fileSlots
       self.parameterDisplays = displays
       self.pluginFamily = manifest.pluginFamily.flatMap {
@@ -466,24 +457,9 @@ final class LoadedModule: Identifiable {
   }
 
   deinit {
-    release()
     api.pointee.destroy(instance)
     // dlclose can unregister Objective-C classes even when RTLD_NODELETE keeps their code mapped.
     if dlsym(library, VS_MODULE_UI_ENTRY_NAME) == nil { dlclose(library) }
-  }
-
-  func prepare() throws {
-    guard state == .idle else { return }
-    var info = vs_prepare_info(
-      struct_size: UInt32(MemoryLayout<vs_prepare_info>.size),
-      sample_rate: 48000, max_frames: 128, channels: 2)
-    var timing = vs_module_timing(
-      struct_size: UInt32(MemoryLayout<vs_module_timing>.size),
-      latency_frames: 0, tail_frames: 0)
-    guard api.pointee.prepare(instance, &info, &timing) == VS_OK else {
-      throw AmpError.message("Cannot prepare \(name)")
-    }
-    state = .prepared
   }
 
   func value(_ id: UInt32) throws -> Float {
@@ -675,10 +651,7 @@ final class LoadedModule: Identifiable {
   }
 
   private func restoreState(_ snapshot: ModuleStateSnapshot) throws {
-    let wasPrepared = state == .prepared
-    release()
     let result = load(snapshot, into: instance)
-    if wasPrepared { try prepare() }
     try check(result, loading: snapshot)
   }
 
@@ -814,41 +787,5 @@ final class LoadedModule: Identifiable {
     }
     defer { api.pointee.destroy(scratch) }
     return try body(scratch)
-  }
-
-  func release() {
-    guard state == .prepared else { return }
-    api.pointee.release(instance)
-    state = .idle
-  }
-
-  func renderProbe() throws -> [Float] {
-    guard state == .prepared else { throw AmpError.message("Amp is not prepared") }
-    var input = [Float](repeating: 0, count: 128)
-    input[0] = 0.5
-    var output = [Float](repeating: 0, count: 256)
-    let result = input.withUnsafeBufferPointer { source in
-      output.withUnsafeMutableBufferPointer { destination in
-        let inputs: [UnsafePointer<Float>?] = [source.baseAddress, source.baseAddress]
-        let outputs: [UnsafeMutablePointer<Float>?] = [
-          destination.baseAddress, destination.baseAddress! + 128,
-        ]
-        return inputs.withUnsafeBufferPointer { inputs in
-          outputs.withUnsafeBufferPointer { outputs in
-            var block = vs_process_block(
-              struct_size: UInt32(MemoryLayout<vs_process_block>.size),
-              inputs: inputs.baseAddress, outputs: outputs.baseAddress, channels: 2, frames: 128,
-              frame_position: 0, flags: UInt32(VS_PROCESS_DISCONTINUITY), events: nil,
-              event_count: 0, tempo: nil, midi_events: nil, midi_event_count: 0,
-              midi_event_size: UInt32(MemoryLayout<vs_midi_event>.size))
-            return api.pointee.process(instance, &block)
-          }
-        }
-      }
-    }
-    guard result == VS_OK, output.allSatisfy({ $0.isFinite }) else {
-      throw AmpError.message("Processing failed: \(name)")
-    }
-    return output
   }
 }

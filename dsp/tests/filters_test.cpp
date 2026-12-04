@@ -1,15 +1,13 @@
 #include <vespera/dsp/filters.hpp>
 
+#include "support.hpp"
+
 #include <algorithm>
 #include <cmath>
-#include <complex>
 #include <cstddef>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
-#include <limits>
-#include <numbers>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -17,61 +15,15 @@
 
 namespace {
 
+using namespace test_support;
 using vespera::dsp::Biquad;
 using vespera::dsp::BiquadCoefficients;
 using vespera::dsp::FirstOrderCoefficients;
 using vespera::dsp::FirstOrderFilter;
 
-int failures = 0;
-const char *current_test = "";
-
-#define CHECK(condition)                                                                           \
-  do {                                                                                             \
-    if (!(condition)) {                                                                            \
-      std::fprintf(stderr, "%s:%d: %s: CHECK(%s) failed\n", __FILE__, __LINE__, current_test,      \
-                   #condition);                                                                    \
-      ++failures;                                                                                  \
-    }                                                                                              \
-  } while (false)
-
-#define CHECK_NEAR(actual, expected, tolerance)                                                    \
-  do {                                                                                             \
-    const double check_actual = (actual);                                                          \
-    const double check_expected = (expected);                                                      \
-    if (!(std::abs(check_actual - check_expected) <= (tolerance))) {                               \
-      std::fprintf(stderr, "%s:%d: %s: %s = %.12g, expected %.12g +/- %g\n", __FILE__, __LINE__,   \
-                   current_test, #actual, check_actual, check_expected,                            \
-                   static_cast<double>(tolerance));                                                \
-      ++failures;                                                                                  \
-    }                                                                                              \
-  } while (false)
-
-template <typename Function> bool throws_invalid(Function &&function) {
-  try {
-    function();
-  } catch (const std::invalid_argument &) {
-    return true;
-  } catch (...) {
-    return false;
-  }
-  return false;
-}
-
 constexpr double rate = 48000.0;
-constexpr double nan = std::numeric_limits<double>::quiet_NaN();
-constexpr double inf = std::numeric_limits<double>::infinity();
 
 double db(double magnitude) { return 20.0 * std::log10(magnitude); }
-
-std::vector<double> noise(std::size_t count, std::uint32_t seed) {
-  std::vector<double> result(count);
-  std::uint32_t state = seed;
-  for (double &sample : result) {
-    state = state * 1664525u + 1013904223u;
-    sample = static_cast<double>(state >> 8) / static_cast<double>(1u << 24) * 2.0 - 1.0;
-  }
-  return result;
-}
 
 template <typename Filter> std::vector<double> impulse_response(Filter filter, std::size_t count) {
   filter.reset();
@@ -80,15 +32,6 @@ template <typename Filter> std::vector<double> impulse_response(Filter filter, s
     result[i] = filter.process(i == 0 ? 1.0 : 0.0);
   }
   return result;
-}
-
-std::complex<double> dtft(const std::vector<double> &signal, double normalized_frequency) {
-  std::complex<double> sum = 0.0;
-  for (std::size_t n = 0; n < signal.size(); ++n) {
-    sum += signal[n] *
-           std::polar(1.0, -2.0 * std::numbers::pi * normalized_frequency * static_cast<double>(n));
-  }
-  return sum;
 }
 
 double response_db(const BiquadCoefficients &c, double frequency) {
@@ -102,7 +45,7 @@ double response_db(const FirstOrderCoefficients &c, double frequency) {
 void test_rejects_invalid_controls() {
   CHECK(throws_invalid([] { (void)BiquadCoefficients::lowpass(7999.0, 100.0, 0.7); }));
   CHECK(throws_invalid([] { (void)BiquadCoefficients::lowpass(768001.0, 100.0, 0.7); }));
-  CHECK(throws_invalid([] { (void)BiquadCoefficients::lowpass(nan, 100.0, 0.7); }));
+  CHECK(throws_invalid([] { (void)BiquadCoefficients::lowpass(qnan, 100.0, 0.7); }));
   CHECK(throws_invalid([] { (void)BiquadCoefficients::lowpass(rate, 0.0, 0.7); }));
   CHECK(throws_invalid([] { (void)BiquadCoefficients::lowpass(rate, -1.0, 0.7); }));
   CHECK(throws_invalid([] { (void)BiquadCoefficients::lowpass(rate, 24000.0, 0.7); }));
@@ -115,13 +58,13 @@ void test_rejects_invalid_controls() {
   CHECK(throws_invalid([] { (void)BiquadCoefficients::bandpass(rate, 1000.0, -1.0); }));
   CHECK(throws_invalid([] { (void)BiquadCoefficients::bandpass(rate, 1000.0, 0.049); }));
   CHECK(throws_invalid([] { (void)BiquadCoefficients::bandpass(rate, 1000.0, 50.01); }));
-  CHECK(throws_invalid([] { (void)BiquadCoefficients::bandpass(rate, 1000.0, nan); }));
+  CHECK(throws_invalid([] { (void)BiquadCoefficients::bandpass(rate, 1000.0, qnan); }));
   CHECK(!throws_invalid([] { (void)BiquadCoefficients::bandpass(rate, 1000.0, 0.05); }));
   CHECK(!throws_invalid([] { (void)BiquadCoefficients::bandpass(rate, 1000.0, 50.0); }));
   CHECK(throws_invalid([] { (void)BiquadCoefficients::peak(rate, 1000.0, 1.0, 48.01); }));
   CHECK(throws_invalid([] { (void)BiquadCoefficients::low_shelf(rate, 1000.0, 1.0, -48.01); }));
   CHECK(throws_invalid([] { (void)BiquadCoefficients::high_shelf(rate, 1000.0, 1.0, inf); }));
-  CHECK(throws_invalid([] { (void)BiquadCoefficients::peak(rate, 1000.0, 1.0, nan); }));
+  CHECK(throws_invalid([] { (void)BiquadCoefficients::peak(rate, 1000.0, 1.0, qnan); }));
   CHECK(!throws_invalid([] { (void)BiquadCoefficients::peak(rate, 1000.0, 1.0, -48.0); }));
   CHECK(throws_invalid([] { (void)FirstOrderCoefficients::lowpass(rate, 0.0); }));
   CHECK(throws_invalid([] { (void)FirstOrderCoefficients::highpass(rate, 24000.0); }));
@@ -137,12 +80,12 @@ void test_raw_coefficients_require_stability() {
   CHECK(throws_invalid([] { (void)BiquadCoefficients::from_raw(1.0, 0.0, 0.0, -2.0, 1.0); }));
   CHECK(throws_invalid([] { (void)BiquadCoefficients::from_raw(1.0, 0.0, 0.0, -1.5, 0.5); }));
   CHECK(throws_invalid([] { (void)BiquadCoefficients::from_raw(1.0, 0.0, 0.0, 1.5, 0.5); }));
-  CHECK(throws_invalid([] { (void)BiquadCoefficients::from_raw(nan, 0.0, 0.0, 0.0, 0.0); }));
+  CHECK(throws_invalid([] { (void)BiquadCoefficients::from_raw(qnan, 0.0, 0.0, 0.0, 0.0); }));
   CHECK(throws_invalid([] { (void)BiquadCoefficients::from_raw(1.0, inf, 0.0, 0.0, 0.0); }));
   CHECK(!throws_invalid([] { (void)FirstOrderCoefficients::from_raw(1.0, 0.0, -0.999); }));
   CHECK(throws_invalid([] { (void)FirstOrderCoefficients::from_raw(1.0, 0.0, -1.0); }));
   CHECK(throws_invalid([] { (void)FirstOrderCoefficients::from_raw(1.0, 0.0, 1.0); }));
-  CHECK(throws_invalid([] { (void)FirstOrderCoefficients::from_raw(1.0, nan, 0.0); }));
+  CHECK(throws_invalid([] { (void)FirstOrderCoefficients::from_raw(1.0, qnan, 0.0); }));
 }
 
 void test_failed_design_leaves_processor_unchanged() {
@@ -162,8 +105,8 @@ void test_failed_design_leaves_processor_unchanged() {
 
   FirstOrderFilter first(FirstOrderCoefficients::lowpass(rate, 500.0));
   const FirstOrderCoefficients before = first.coefficients();
-  CHECK(
-      throws_invalid([&] { first.set_coefficients(FirstOrderCoefficients::highpass(rate, nan)); }));
+  CHECK(throws_invalid(
+      [&] { first.set_coefficients(FirstOrderCoefficients::highpass(rate, qnan)); }));
   CHECK(first.coefficients() == before);
 }
 
@@ -377,7 +320,7 @@ void test_reset_clears_history() {
   }
 
   for (std::size_t i = 0; i < 4; ++i) {
-    (void)biquad.process(nan);
+    (void)biquad.process(qnan);
   }
   CHECK(std::isnan(biquad.process(0.0)));
   biquad.reset();
@@ -479,13 +422,7 @@ int main() {
        test_coefficient_change_keeps_state_and_stays_bounded},
   };
   for (const auto &[name, test] : tests) {
-    current_test = name;
-    test();
+    run(name, test);
   }
-  if (failures != 0) {
-    std::fprintf(stderr, "%d failure(s)\n", failures);
-    return 1;
-  }
-  std::puts("all DSP filter tests passed");
-  return 0;
+  return finish("filter");
 }

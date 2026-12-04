@@ -9,17 +9,6 @@
 #include <cstdint>
 #include <new>
 
-#ifndef OPAQUE_MODULE_ID
-#define OPAQUE_MODULE_ID "dev.vespera.test.opaque-state"
-#endif
-
-// Nonzero makes every prepare fail, so tests can make a host's commit fail after validation.
-namespace {
-int fail_prepare = 0;
-}
-
-extern "C" VS_MODULE_EXPORT int *opaque_state_prepare_control() { return &fail_prepare; }
-
 namespace {
 constexpr uint32_t schema = 3;
 constexpr size_t state_bytes = 16;
@@ -55,9 +44,6 @@ vs_result create(void **out) {
 }
 void destroy(void *instance) { delete static_cast<Instance *>(instance); }
 vs_result prepare(void *instance, const vs_prepare_info *, vs_module_timing *timing) {
-  if (fail_prepare) {
-    return VS_ERROR_STATE;
-  }
   static_cast<Instance *>(instance)->prepared = true;
   if (timing) {
     timing->latency_frames = 0;
@@ -164,7 +150,7 @@ vs_result load(void *instance, uint32_t version, const uint8_t *buffer, uint64_t
 
 const vs_module_api api{sizeof(vs_module_api),
                         VS_MODULE_ABI_VERSION,
-                        OPAQUE_MODULE_ID,
+                        "dev.vespera.test.opaque-state",
                         "Opaque State",
                         "2.1.0",
                         VS_LAYOUT_MONO | VS_LAYOUT_STEREO,

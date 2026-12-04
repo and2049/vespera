@@ -4,11 +4,8 @@
 #ifndef MIDI_ID
 #define MIDI_ID "test.midi"
 #endif
-// Additive builds add the held note to their input instead of replacing it, so several MIDI
-// modules in one chain each leave an audible trace.
-#ifndef MIDI_ADDITIVE
-#define MIDI_ADDITIVE 0
-#endif
+// Adds the held note to its input, so several MIDI modules in one chain each leave an audible
+// trace.
 
 namespace {
 struct State {
@@ -48,8 +45,7 @@ vs_result process(void *instance, const vs_process_block *block) {
       state.note = (event.status & 0xf0) == 0x90 && event.data2 ? event.data1 / 128.0f : 0;
     }
     for (uint32_t c = 0; c < block->channels; ++c) {
-      block->outputs[c][frame] =
-          (MIDI_ADDITIVE ? block->inputs[c][frame] : 0.0f) + state.note * state.gain;
+      block->outputs[c][frame] = block->inputs[c][frame] + state.note * state.gain;
     }
   }
   return VS_OK;

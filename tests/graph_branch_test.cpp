@@ -4,19 +4,17 @@
 
 #include "fixtures/branch_control.h"
 #include "fixtures/shared_control.h"
-
-#include <dlfcn.h>
+#include "support/allocation_counter.hpp"
+#include "support/check.hpp"
+#include "support/fixture_control.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <functional>
 #include <map>
-#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -24,28 +22,10 @@
 
 namespace {
 
-std::atomic<bool> counting_allocations{false};
-std::atomic<uint64_t> allocation_count{0};
-
-}
-
-void *operator new(std::size_t size) {
-  if (counting_allocations.load(std::memory_order_relaxed)) {
-    allocation_count.fetch_add(1, std::memory_order_relaxed);
-  }
-  if (void *memory = std::malloc(size == 0 ? 1 : size)) {
-    return memory;
-  }
-  throw std::bad_alloc();
-}
-
-void *operator new[](std::size_t size) { return operator new(size); }
-void operator delete(void *memory) noexcept { std::free(memory); }
-void operator delete[](void *memory) noexcept { std::free(memory); }
-void operator delete(void *memory, std::size_t) noexcept { std::free(memory); }
-void operator delete[](void *memory, std::size_t) noexcept { std::free(memory); }
-
-namespace {
+using test_support::allocation_count;
+using test_support::counting_allocations;
+using test_support::current_test;
+using test_support::throws;
 
 using vespera::Block;
 using vespera::Branch;
@@ -57,31 +37,6 @@ using vespera::MixLaw;
 using vespera::NodeId;
 
 using Signal = std::vector<std::vector<float>>;
-
-int failures = 0;
-const char *current_test = "";
-
-#define CHECK(condition)                                                                           \
-  do {                                                                                             \
-    if (!(condition)) {                                                                            \
-      std::fprintf(stderr, "%s:%d: [%s] check failed: %s\n", __FILE__, __LINE__, current_test,     \
-                   #condition);                                                                    \
-      ++failures;                                                                                  \
-    }                                                                                              \
-  } while (0)
-
-template <typename Exception>
-bool throws(const std::function<void()> &action, const char *contains = nullptr) {
-  try {
-    action();
-  } catch (const Exception &error) {
-    return contains == nullptr || std::string(error.what()).find(contains) != std::string::npos;
-  } catch (const std::exception &error) {
-    std::fprintf(stderr, "[%s] unexpected exception: %s\n", current_test, error.what());
-    return false;
-  }
-  return false;
-}
 
 struct Paths {
   std::filesystem::path branch;
@@ -669,14 +624,11 @@ void test_stages() {
 }
 
 SharedFixtureStats &shared_stats(const std::filesystem::path &path) {
-  void *handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-  auto entry =
-      handle ? reinterpret_cast<SharedFixtureStats *(*)()>(dlsym(handle, "shared_fixture_stats"))
-             : nullptr;
-  if (entry == nullptr) {
+  auto *stats = test_support::open_control<SharedFixtureStats>(path, "shared_fixture_stats");
+  if (stats == nullptr) {
     throw std::runtime_error("cannot read shared fixture statistics of " + path.string());
   }
-  return *entry();
+  return *stats;
 }
 
 // A shared-capable branch next to compatible shared nodes is its own engine, prepared with the
@@ -1000,17 +952,7 @@ int main(int argc, char **argv) {
         test_start_snap_reset, test_stages, test_in_place, test_no_bypass_capability,
         test_set_branch_rules, test_failure, test_allocation_free, test_shared_branch_engine,
         test_midi_branch, test_independent_branches, test_canonical_branch_mix}) {
-    try {
-      test();
-    } catch (const std::exception &error) {
-      std::fprintf(stderr, "[%s] unexpected exception: %s\n", current_test, error.what());
-      ++failures;
-    }
+    test_support::guard(test);
   }
-  if (failures != 0) {
-    std::fprintf(stderr, "%d graph branch check(s) failed\n", failures);
-    return 1;
-  }
-  std::puts("graph branch tests passed");
-  return 0;
+  return test_support::summary("graph branch");
 }

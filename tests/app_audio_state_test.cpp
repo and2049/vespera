@@ -1,5 +1,6 @@
 #include "app_audio_client.hpp"
 #include "fake_audio_engine.h"
+#include "support/check.hpp"
 
 #include <array>
 #include <bit>
@@ -16,25 +17,11 @@
 namespace {
 using Json = nlohmann::json;
 
-void check(bool condition, std::source_location location = std::source_location::current()) {
-  if (!condition) {
-    throw std::runtime_error("audio bridge state check failed at line " +
-                             std::to_string(location.line()));
-  }
-}
+using test_support::check;
 
 // Schema 3 state of the opaque-state fixture: enabled, gain, bias, polarity.
 Json state(float enabled, float gain, float bias, float polarity) {
-  std::string hex;
-  for (float value : {enabled, gain, bias, polarity}) {
-    const auto bits = std::bit_cast<uint32_t>(value);
-    for (int b = 0; b < 4; ++b) {
-      char text[3];
-      std::snprintf(text, sizeof text, "%02x", (bits >> (8 * b)) & 0xffu);
-      hex += text;
-    }
-  }
-  return {{"schema", 3}, {"data", hex}};
+  return {{"schema", 3}, {"data", bridge_test::state_hex({enabled, gain, bias, polarity})}};
 }
 
 Json module(const std::string &binary, const char *slot, float gain, float bias, float polarity,
@@ -62,15 +49,7 @@ int main(int argc, char **argv) {
     void *instance = api->create();
     check(instance != nullptr);
     auto send = [&](const Json &request) { return settled_audio_request(api, instance, request); };
-    Json config{{"audio",
-                 {{"backend", "fake"},
-                  {"inputDevice", "input-device"},
-                  {"outputDevice", "output-device"},
-                  {"inputChannels", {0}},
-                  {"outputChannels", {0, 1}},
-                  {"sampleRate", 48000},
-                  {"bufferSize", 128},
-                  {"monitor", true}}},
+    Json config{{"audio", bridge_test::fake_audio()},
                 {"globals", Json::object()},
                 {"amp", module(binary, nullptr, 0.5f, 0.1f, -1)},
                 {"preFX", Json::array()},

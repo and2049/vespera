@@ -55,14 +55,8 @@ struct AmpCarousel: View {
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background {
-      if expanded == nil {
-        CarouselScrollInput(
-          onStep: CarouselNavigation(
-            count: catalog.amps.count, selectedIndex: catalog.selectedIndex,
-            onSelect: catalog.select
-          ).step)
-      }
-    }
+    .carouselSwipe(
+      count: catalog.amps.count, selectedIndex: catalog.selectedIndex, enabled: expanded == nil,
+      onSelect: catalog.select)
   }
 }

@@ -142,9 +142,8 @@ void raise_peak(std::atomic<float> &peak, float value) noexcept {
 
 }
 
-AudioError::AudioError(int32_t code, std::string operation, const std::string &detail)
-    : std::runtime_error(describe(code, operation, detail)), code_(code),
-      operation_(std::move(operation)) {}
+AudioError::AudioError(int32_t code, const std::string &operation, const std::string &detail)
+    : std::runtime_error(describe(code, operation, detail)), code_(code) {}
 
 const char *audio_result_name(int32_t code) noexcept {
   switch (code) {

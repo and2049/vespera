@@ -9,8 +9,7 @@ final class AudioPowerRecovery {
     case waiting(deadline: TimeInterval, nextAttempt: TimeInterval, lastError: String?)
   }
 
-  private let notifications: NotificationCenter
-  private let now: () -> TimeInterval
+  private let notifications = NSWorkspace.shared.notificationCenter
   private let isRunning: () -> Bool
   private let suspend: () throws -> Void
   private let resume: () throws -> Void
@@ -21,17 +20,13 @@ final class AudioPowerRecovery {
   private var observers: [NSObjectProtocol] = []
 
   init(
-    notifications: NotificationCenter = NSWorkspace.shared.notificationCenter,
-    now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
     isRunning: @escaping () -> Bool,
     suspend: @escaping () throws -> Void,
     resume: @escaping () throws -> Void,
     onWaiting: @escaping () -> Void,
-    onIdleWake: @escaping () -> Void = {},
+    onIdleWake: @escaping () -> Void,
     onFailure: @escaping (String) -> Void
   ) {
-    self.notifications = notifications
-    self.now = now
     self.isRunning = isRunning
     self.suspend = suspend
     self.resume = resume
@@ -99,7 +94,7 @@ final class AudioPowerRecovery {
   private func didWake() {
     switch phase {
     case .sleepingActive:
-      let time = now()
+      let time = ProcessInfo.processInfo.systemUptime
       phase = .waiting(deadline: time + 10, nextAttempt: time, lastError: nil)
       onWaiting()
       poll()
@@ -113,7 +108,7 @@ final class AudioPowerRecovery {
 
   func poll() {
     guard case .waiting(let deadline, let nextAttempt, let lastError) = phase else { return }
-    let time = now()
+    let time = ProcessInfo.processInfo.systemUptime
     if time >= deadline {
       phase = .awake
       onFailure(

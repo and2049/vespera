@@ -2,7 +2,7 @@ import SwiftUI
 
 struct SpecialFXPage: View {
   @ObservedObject var catalog: SpecialFXCatalog
-  @ObservedObject var audio: AudioController
+  @State private var expanded: String?
 
   var body: some View {
     VStack(spacing: 8) {
@@ -25,12 +25,14 @@ struct SpecialFXPage: View {
       if let error = catalog.error {
         Text(error).statusMessage()
       }
-      ModuleCarousel(
+      BrowsableCarousel(
         modules: catalog.modules, selectedIndex: catalog.shownIndex,
-        label: "Special FX editor", marked: catalog.active, onSelect: catalog.show
-      )
-      .padding(.bottom, 12)
+        label: "Special FX editor", browseTitle: "Browse Special FX", marked: catalog.active,
+        expanded: $expanded, onSelect: catalog.show)
     }
     .padding(.horizontal, 38)
+    .carouselSwipe(
+      count: catalog.modules.count, selectedIndex: catalog.shownIndex, enabled: expanded == nil,
+      onSelect: catalog.show)
   }
 }

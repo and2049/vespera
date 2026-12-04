@@ -7,32 +7,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
 
 namespace vespera {
-
-namespace {
-
-bool finite(const float *const *channels, uint32_t count, uint32_t frames) noexcept {
-  for (uint32_t c = 0; c < count; ++c) {
-    for (uint32_t i = 0; i < frames; ++i) {
-      if (!std::isfinite(channels[c][i])) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-uint64_t saturating_add(uint64_t a, uint64_t b) noexcept {
-  return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max()
-                                                      : a + b;
-}
-
-}
 
 OfflineRenderer::OfflineRenderer(Graph &graph, const OfflineRenderSettings &settings)
     : graph_(graph), settings_(settings) {
@@ -83,12 +62,12 @@ uint64_t OfflineRenderer::tail_frames() const noexcept {
   if (core_io_) {
     const auto &io = *settings_.core_io;
     if (io.doubler_enabled) {
-      tail = saturating_add(
+      tail = detail::saturating_add(
           tail, std::max<uint64_t>(1, static_cast<uint64_t>(std::lround(
                                           settings_.sample_rate * io.doubler_delay_ms / 1000.0))));
     }
     if (io.transpose_semitones != 0.0f) {
-      tail = saturating_add(tail, core_io_->input_latency_frames());
+      tail = detail::saturating_add(tail, core_io_->input_latency_frames());
     }
   }
   return std::min(tail, limit);
@@ -111,7 +90,7 @@ void OfflineRenderer::process(const float *const *inputs, float *const *outputs,
                               std::to_string(result) + ")");
   };
   std::array<float *, 2> sanitised{};
-  if (!finite(inputs, input_channels, frames)) {
+  if (!detail::finite_samples(inputs, input_channels, frames)) {
     for (uint32_t c = 0; c < input_channels; ++c) {
       sanitised[c] = sanitised_.data() + static_cast<size_t>(c) * settings_.block_size;
     }
@@ -138,7 +117,7 @@ void OfflineRenderer::process(const float *const *inputs, float *const *outputs,
     conditioned[c] = conditioned_.data() + static_cast<size_t>(c) * settings_.block_size;
   }
   if (!core_io_->process_input(inputs, conditioned.data(), input_channels, frames) ||
-      !finite(conditioned.data(), input_channels, frames)) {
+      !detail::finite_samples(conditioned.data(), input_channels, frames)) {
     throw std::runtime_error("Offline render input conditioning failed at frame " + at_frame());
   }
   const std::array<const float *, 2> graph_input{conditioned[0], conditioned[1]};
@@ -151,7 +130,7 @@ void OfflineRenderer::process(const float *const *inputs, float *const *outputs,
   const std::array<const float *, 2> graph_output{adapter_->output(0), adapter_->output(1)};
   if (!core_io_->process_output(graph_output.data(), settings_.graph_channels, outputs, 2,
                                 frames) ||
-      !finite(outputs, 2, frames)) {
+      !detail::finite_samples(outputs, 2, frames)) {
     throw std::runtime_error("Offline render output conditioning failed at frame " + at_frame());
   }
   position_ += frames;

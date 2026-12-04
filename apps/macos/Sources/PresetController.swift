@@ -75,7 +75,7 @@ final class PresetController: ObservableObject {
     }
     if case .named(let id) = saved, entries.contains(where: { $0.id == id }) {
       do {
-        try apply(try store.loadDocument(id))
+        try apply(try store.load(id))
         try commit(saved)
         error = messages.isEmpty ? nil : messages.joined(separator: " ")
         return
@@ -102,7 +102,7 @@ final class PresetController: ObservableObject {
       switch target {
       case .defaultPreset: try loadDefault()
       case .named(let id):
-        try apply(try store.loadDocument(id))
+        try apply(try store.load(id))
         try commit(target)
       }
       error = nil
@@ -186,7 +186,7 @@ final class PresetController: ObservableObject {
     guard case .named = selection else { return }
     guard resolveUnsavedChanges() else { return }
     do {
-      guard let saved = try store.loadDefaultDocument() else {
+      guard let saved = try store.loadDefault() else {
         throw AmpError.message("Default has not been saved yet")
       }
       try apply(saved)
@@ -201,16 +201,15 @@ final class PresetController: ObservableObject {
   /// loads it. A name already in use gets a number rather than replacing anything.
   func importPreset() {
     guard let url = prompts.importFile() else { return }
-    let document: PresetStore.Document
+    let imported: RigPreset
     do {
-      document = try PresetStore.document(url)
-      _ = try audio.stageRig(document.preset.rig)
+      imported = try PresetStore.read(url)
+      _ = try audio.stageRig(imported.rig)
     } catch {
       self.error = "Could not import \(url.lastPathComponent): \(error.localizedDescription)"
       return
     }
     guard resolveUnsavedChanges() else { return }
-    let imported = document.preset
     let base =
       (try? PresetStore.validName(imported.name))
       ?? ((try? PresetStore.validName(url.deletingPathExtension().lastPathComponent)) ?? "Imported")
@@ -222,7 +221,7 @@ final class PresetController: ObservableObject {
     }
     entries = PresetStore.sorted(entries + [PresetStore.Entry(id: id, name: name)])
     do {
-      try apply(document)
+      try apply(imported)
       try commit(.named(id))
       error = nil
     } catch {
@@ -296,7 +295,7 @@ final class PresetController: ObservableObject {
 
   /// Loads the saved Default, creating it from the current settings the first time.
   private func loadDefault() throws {
-    if let saved = try store.loadDefaultDocument() {
+    if let saved = try store.loadDefault() {
       try apply(saved)
     } else {
       try store.saveDefault(try audio.captureRig())
@@ -315,18 +314,9 @@ final class PresetController: ObservableObject {
     persistSelection()
   }
 
-  /// Loads a preset file and shows its notices. When moving modules to Special FX changes what
-  /// it processes, its original bytes are preserved first; failing to preserve them cancels the
-  /// load, since an autosave could otherwise replace the only copy.
-  private func apply(_ document: PresetStore.Document) throws {
-    let notices = try audio.applyRig(document.preset.rig) { [store] staged in
-      guard staged.relocationLossy else { return }
-      do { try store.preserve(document.data) } catch {
-        throw AmpError.message(
-          "Could not keep a copy of the original preset before moving modules to Special FX: "
-            + error.localizedDescription)
-      }
-    }
+  /// Loads a preset and shows its notices.
+  private func apply(_ preset: RigPreset) throws {
+    let notices = try audio.applyRig(preset.rig)
     notice =
       notices.isEmpty
       ? nil : "Preset notices: \(notices.joined(separator: "; "))."

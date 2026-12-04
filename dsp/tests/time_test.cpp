@@ -2,17 +2,16 @@
 #include <vespera/dsp/dynamics.hpp>
 #include <vespera/dsp/oscillator.hpp>
 
+#include "support.hpp"
+
 #include <cmath>
 #include <cstddef>
-#include <cstdio>
-#include <functional>
 #include <limits>
-#include <numbers>
-#include <stdexcept>
 #include <vector>
 
 namespace {
 
+using namespace test_support;
 using vespera::dsp::DelayConfig;
 using vespera::dsp::EnvelopeConfig;
 using vespera::dsp::EnvelopeFollower;
@@ -21,43 +20,15 @@ using vespera::dsp::Lfo;
 using vespera::dsp::LfoConfig;
 using vespera::dsp::LfoWaveform;
 
-int failures = 0;
-const char *current_test = "";
-
-void check(bool condition, const char *expression, int line) {
-  if (!condition) {
-    ++failures;
-    std::fprintf(stderr, "%s:%d: %s failed\n", current_test, line, expression);
-  }
-}
-
-#define CHECK(expression) check((expression), #expression, __LINE__)
-
-bool near(double actual, double expected, double tolerance) {
-  return std::fabs(actual - expected) <= tolerance;
-}
-
-bool throws_invalid(const std::function<void()> &action) {
-  try {
-    action();
-  } catch (const std::invalid_argument &) {
-    return true;
-  }
-  return false;
-}
-
-constexpr double nan = std::numeric_limits<double>::quiet_NaN();
-constexpr double inf = std::numeric_limits<double>::infinity();
-
 void envelope_rejects_invalid_configuration() {
   current_test = "envelope_rejects_invalid_configuration";
   CHECK(throws_invalid([] { EnvelopeFollower{{7999.0, 0.01, 0.1}}; }));
-  CHECK(throws_invalid([] { EnvelopeFollower{{nan, 0.01, 0.1}}; }));
+  CHECK(throws_invalid([] { EnvelopeFollower{{qnan, 0.01, 0.1}}; }));
   CHECK(throws_invalid([] { EnvelopeFollower{{768001.0, 0.01, 0.1}}; }));
   CHECK(throws_invalid([] { EnvelopeFollower{{48000.0, -1e-9, 0.1}}; }));
   CHECK(throws_invalid([] { EnvelopeFollower{{48000.0, 0.01, 60.000001}}; }));
   CHECK(throws_invalid([] { EnvelopeFollower{{48000.0, inf, 0.1}}; }));
-  CHECK(throws_invalid([] { EnvelopeFollower{{48000.0, 0.01, nan}}; }));
+  CHECK(throws_invalid([] { EnvelopeFollower{{48000.0, 0.01, qnan}}; }));
   CHECK(!throws_invalid([] { EnvelopeFollower{{8000.0, 0.0, 60.0}}; }));
   CHECK(!throws_invalid([] { EnvelopeFollower{{768000.0, 60.0, 0.0}}; }));
 
@@ -138,7 +109,7 @@ void delay_rejects_invalid_configuration() {
   CHECK(throws_invalid([] { FractionalDelay{{1000.0, 8, 0.0}}; }));
   CHECK(throws_invalid([] { FractionalDelay{{48000.0, 8, 8.5}}; }));
   CHECK(throws_invalid([] { FractionalDelay{{48000.0, 8, -0.1}}; }));
-  CHECK(throws_invalid([] { FractionalDelay{{48000.0, 8, nan}}; }));
+  CHECK(throws_invalid([] { FractionalDelay{{48000.0, 8, qnan}}; }));
   CHECK(throws_invalid(
       [] { FractionalDelay{{48000.0, vespera::dsp::maximum_delay_samples + 1, 0.0}}; }));
 
@@ -239,7 +210,7 @@ void lfo_rejects_invalid_configuration() {
   current_test = "lfo_rejects_invalid_configuration";
   CHECK(throws_invalid([] { Lfo{{48000.0, -0.001, LfoWaveform::sine, 0.0}}; }));
   CHECK(throws_invalid([] { Lfo{{48000.0, 24000.001, LfoWaveform::sine, 0.0}}; }));
-  CHECK(throws_invalid([] { Lfo{{48000.0, nan, LfoWaveform::sine, 0.0}}; }));
+  CHECK(throws_invalid([] { Lfo{{48000.0, qnan, LfoWaveform::sine, 0.0}}; }));
   CHECK(throws_invalid([] { Lfo{{5.0, 1.0, LfoWaveform::sine, 0.0}}; }));
   CHECK(throws_invalid([] { Lfo{{48000.0, 1.0, LfoWaveform::sine, 1.0}}; }));
   CHECK(throws_invalid([] { Lfo{{48000.0, 1.0, LfoWaveform::sine, -0.1}}; }));
@@ -369,10 +340,5 @@ int main() {
   lfo_waveform_segments();
   lfo_phase_advance_reset_and_continuity();
   lfo_cycle_count_matches_frequency();
-  if (failures != 0) {
-    std::fprintf(stderr, "%d failure(s)\n", failures);
-    return 1;
-  }
-  std::puts("dsp time tests passed");
-  return 0;
+  return finish("time");
 }

@@ -149,12 +149,6 @@ public:
 #endif
   }
 
-  void connect(MidiQueue &queue, NodeId node, int32_t source_id, uint32_t channel) {
-    connect(queue,
-            node == invalid_node_id ? std::span<const NodeId>() : std::span<const NodeId>(&node, 1),
-            source_id, channel);
-  }
-
   // Connects nothing when there is no source or no target.
   void connect(MidiQueue &queue, std::span<const NodeId> nodes, int32_t source_id,
                uint32_t channel) {

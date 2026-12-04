@@ -1519,16 +1519,14 @@ struct AppAudio {
       }
       return tempo_json(tempo);
     }
-    if (op == "amp" || op == "rig") {
+    if (op == "rig") {
       if (session.state() != SessionState::running && !candidate.loading()) {
         return nullptr;
       }
       auto next = configuration;
       next["amp"] = j.at("amp");
       next["eq"] = j.value("eq", Json::array());
-      if (op == "rig") {
-        next["cabinet"] = j.at("cabinet");
-      }
+      next["cabinet"] = j.at("cabinet");
       reconfigure(next);
       return status();
     }

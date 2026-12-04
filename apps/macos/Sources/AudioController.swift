@@ -19,7 +19,6 @@ struct AudioDeviceInfo: Codable, Identifiable {
   let inputs: [AudioChannelInfo]
   let outputs: [AudioChannelInfo]
   let rates: [UInt32]
-  let currentRate: UInt32
   let minimumBuffer: UInt32
   let maximumBuffer: UInt32
   let preferredBuffer: UInt32
@@ -95,15 +94,10 @@ struct AudioStatus: Decodable {
   let state: State
   let recovery: String
   let lastError: Int
-  let blocks: UInt64
   let beat: Double?
   let input: [Float]
   let output: [Float]
-  let sampleRate: UInt32?
-  let bufferSize: UInt32?
-  let latencyFrames: UInt32?
   let midiSource: Int32?
-  let midiDropped: UInt64?
   /// Modules of the running graph whose status is not ready.
   let modules: [ModuleRuntimeStatus]?
   let candidate: CandidatePreparationStatus?
@@ -138,8 +132,6 @@ struct CandidatePreparationStatus: Decodable {
     }
   }
 
-  let generation: UInt64
-  let activeGeneration: UInt64
   let state: State
   let error: String
   let modules: [ModuleRuntimeStatus]?
@@ -325,9 +317,6 @@ final class AudioController: ObservableObject {
   private let mappingInput = MIDIMappingInput()
   /// Where audio settings, globals, tempo and MIDI mappings persist.
   private let defaults: UserDefaults
-  /// The MIDI mappings as saved before any was retargeted to a module that moved to Special FX,
-  /// stored once and never overwritten.
-  static let mappingsBeforeRelocationKey = "audio.midiMappings.beforeSpecialFXRelocation"
   private var bridge: AudioBridge?
   private enum Polling {
     case notStarted
@@ -401,21 +390,12 @@ final class AudioController: ObservableObject {
   /// selections or global controls.
   var onRigEdit: (() -> Void)?
   private var rigObservers: [AnyCancellable] = []
-  /// Submits a staged preset to the audio side; throwing rejects it. Replaceable for tests.
-  var submitPreset: (([String: Any]) throws -> Void)?
-  /// Sends a record or reamp request to the audio side and returns its value. Replaceable for
-  /// tests.
-  var submitTakeRequest: (([String: Any]) throws -> Data)?
   private let takeDirectory: URL
-  private let takeTemporaryDirectory: URL
-  private let takePrompts: TakeController.Prompts
   /// Input recording and offline rendering through the current rig.
   private(set) lazy var takes = TakeController(
-    directory: takeDirectory, temporaryDirectory: takeTemporaryDirectory, defaults: defaults,
-    prompts: takePrompts,
+    directory: takeDirectory, defaults: defaults, prompts: .standard,
     request: { [weak self] request in
       guard let self else { throw AmpError.message("Audio backend is unavailable.") }
-      if let submit = self.submitTakeRequest { return try submit(request) }
       guard let bridge = self.bridge else {
         throw AmpError.message("Audio backend is unavailable.")
       }
@@ -442,20 +422,16 @@ final class AudioController: ObservableObject {
     amps: AmpCatalog = AmpCatalog(), preFX: PedalCatalog = PedalCatalog(),
     postFX: PedalCatalog = PedalCatalog(position: .post),
     cabinets: CabinetCatalog = CabinetCatalog(), specialFX: SpecialFXCatalog = SpecialFXCatalog(),
-    defaults: UserDefaults = .standard, takeDirectory: URL = TakeController.standardDirectory,
-    takeTemporaryDirectory: URL = FileManager.default.temporaryDirectory,
-    takePrompts: TakeController.Prompts = .standard
+    defaults: UserDefaults = .standard, takeDirectory: URL = TakeController.standardDirectory
   ) {
     self.defaults = defaults
     self.takeDirectory = takeDirectory
-    self.takeTemporaryDirectory = takeTemporaryDirectory
-    self.takePrompts = takePrompts
     self.amps = amps
     self.cabinets = cabinets
     self.preFX = preFX
     self.postFX = postFX
     self.specialFX = specialFX
-    let relocated = loadPersistedState()
+    loadPersistedState()
     do {
       bridge = try AudioBridge()
       try startBackend()
@@ -463,33 +439,17 @@ final class AudioController: ObservableObject {
       report(error)
       transition(to: .failed)
     }
-    if relocated > 0 {
-      notice =
-        relocated == 1
-        ? "1 MIDI mapping now targets a module that moved to Special FX."
-        : "\(relocated) MIDI mappings now target modules that moved to Special FX."
-    }
     wireCatalogs()
     observeDevices()
     startPolling()
   }
 
-  /// Decodes the saved MIDI mappings, audio configuration and global controls, retargeting
-  /// mappings whose module moved to Special FX; returns how many moved.
-  private func loadPersistedState() -> Int {
-    var relocatedMappings = 0
+  /// Decodes the saved MIDI mappings, audio configuration and global controls.
+  private func loadPersistedState() {
     if let data = defaults.data(forKey: "audio.midiMappings"),
       let saved = try? Self.decoder.decode([MIDIMapping].self, from: data)
     {
-      let relocated = MIDIMapping.relocated(saved, special: Set(specialFX.modules.map(\.id)))
-      midiMappings = relocated.mappings
-      relocatedMappings = relocated.moved
-      if relocated.moved > 0 {
-        if defaults.data(forKey: Self.mappingsBeforeRelocationKey) == nil {
-          defaults.set(data, forKey: Self.mappingsBeforeRelocationKey)
-        }
-        defaults.set(try? JSONEncoder().encode(relocated.mappings), forKey: "audio.midiMappings")
-      }
+      midiMappings = saved
     }
     if let saved = defaults.data(forKey: "audio.configuration"),
       let config = try? Self.decoder.decode(AudioConfiguration.self, from: saved)
@@ -501,7 +461,6 @@ final class AudioController: ObservableObject {
     {
       globals = settings
     }
-    return relocatedMappings
   }
 
   /// Hands the backend the saved tempo, shares the beat clock with the catalogs and picks the
@@ -616,12 +575,6 @@ final class AudioController: ObservableObject {
     _ = powerRecovery
     guard case .notStarted = polling else { return }
     schedulePoll(requiredCadence)
-  }
-
-  /// The cadence the bridge is polled at; nil before polling starts and after shutdown.
-  var pollCadence: PollCadence? {
-    if case .active(let cadence, _) = polling { return cadence }
-    return nil
   }
 
   private var requiredCadence: PollCadence {
@@ -955,7 +908,6 @@ final class AudioController: ObservableObject {
   }
 
   private func submit(_ request: [String: Any]) throws {
-    if let submitPreset { return try submitPreset(request) }
     guard state == .running else { return }
     guard bridge != nil else { throw AmpError.message("Audio backend is unavailable.") }
     try requestRigChange(request)
@@ -1069,29 +1021,7 @@ final class AudioController: ObservableObject {
 
   /// Loads `rig` as one change; `RigStager.applyRig` describes the commit and rollback.
   @discardableResult
-  func applyRig(_ rig: RigSnapshot, beforeCommit: ((RigStager.StagedRig) throws -> Void)? = nil)
-    throws -> [String]
-  {
-    try stager.applyRig(rig, globals: globals, beforeCommit: beforeCommit)
-  }
-
-  // MARK: Offline rendering
-
-  /// Renders the current module sections offline through the audio backend's graph builder,
-  /// with fresh module instances. Global controls are not applied.
-  func renderOffline(input: [[Float]], sampleRate: UInt32 = 48000, blockSize: UInt32 = 128)
-    throws -> [[Float]]
-  {
-    guard let bridge else { throw AmpError.message("Audio backend is unavailable.") }
-    var configuration = try startConfiguration()
-    configuration.removeValue(forKey: "globals")
-    let data = try bridge.request(
-      .renderGraph,
-      [
-        "configuration": configuration, "input": input, "sampleRate": sampleRate,
-        "blockSize": blockSize, "bpm": tempo.bpm,
-      ])
-    struct Rendered: Decodable { let output: [[Float]] }
-    return try Self.decoder.decode(Rendered.self, from: data).output
+  func applyRig(_ rig: RigSnapshot) throws -> [String] {
+    try stager.applyRig(rig, globals: globals)
   }
 }

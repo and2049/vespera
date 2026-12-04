@@ -118,8 +118,6 @@ struct ModuleManifest: Codable {
   /// A Special FX module's `SpecialFXPlacement` raw value; absent or null means after the
   /// cabinet. Decoded as text so that discovery can reject an unknown value by name.
   var placement: String? = nil
-  /// Categories in which packages of this ID are older copies of this package.
-  var formerCategories: [String]? = nil
   /// A Special FX module that listens to the chain input and is mixed in by the host.
   struct Routing: Codable, Equatable {
     struct Mix: Codable, Equatable {
@@ -273,19 +271,6 @@ struct ModuleManifest: Codable {
     return description
   }
 
-  /// Checks `formerCategories`: distinct known categories other than the package's own.
-  func validateFormerCategories() throws {
-    guard let formerCategories else { return }
-    let known = ModuleDiscovery.categoryFolders.keys.sorted()
-    guard Set(formerCategories).count == formerCategories.count,
-      formerCategories.allSatisfy({ $0 != category && known.contains($0) })
-    else {
-      throw AmpError.message(
-        "Invalid formerCategories: list distinct categories other than \(category) from "
-          + known.joined(separator: ", "))
-    }
-  }
-
   /// The declared window background after the checks discovery makes for every package: an amp's
   /// regular file inside its resources whose PNG header is within the size budget.
   func windowBackground(relativeTo directory: URL) throws -> URL? {
@@ -408,9 +393,7 @@ enum ModuleDiscovery {
     }
   }
 
-  /// Valid packages with an ID seen before load only once: the first of them, unless another
-  /// category's package of that ID names its category in `formerCategories`. Such a superseded
-  /// package is reported for the user to remove and never loaded; it is never deleted.
+  /// Valid packages with an ID seen before load only once: the first of them.
   static func scan(_ directories: [URL]) -> (packages: [ModulePackage], failures: [String]) {
     var valid: [ModulePackage] = []
     var failures: [String] = []
@@ -456,7 +439,6 @@ enum ModuleDiscovery {
             }
             _ = try manifest.specialFXRoutes()
             try ModuleManifest.validateRoutingKeys(try JSONSerialization.jsonObject(with: data))
-            try manifest.validateFormerCategories()
             if let width = manifest.boardWidth {
               guard ["pre-fx", "post-fx"].contains(manifest.category), manifest.boardUnits != nil
               else {
@@ -503,18 +485,7 @@ enum ModuleDiscovery {
     var packages: [ModulePackage] = []
     var identities = Set<String>()
     for package in valid {
-      let manifest = package.manifest
-      if let successor = valid.first(where: {
-        $0.manifest.id == manifest.id && $0.manifest.category != manifest.category
-          && $0.manifest.formerCategories?.contains(manifest.category) == true
-      }) {
-        failures.append(
-          "\(package.directory.lastPathComponent) is an older \(manifest.category) copy of "
-            + "\(manifest.id), which is now a \(successor.manifest.category) module; remove "
-            + package.directory.path)
-        continue
-      }
-      guard identities.insert(manifest.id).inserted else { continue }
+      guard identities.insert(package.manifest.id).inserted else { continue }
       packages.append(package)
     }
     return (packages, failures)

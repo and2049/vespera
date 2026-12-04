@@ -2,66 +2,27 @@
 
 #include "fake_audio_engine.h"
 #include "fixtures/probe_control.h"
-
-#include <dlfcn.h>
+#include "support/allocation_counter.hpp"
+#include "support/check.hpp"
+#include "support/fake_session.hpp"
+#include "support/fixture_control.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <functional>
 #include <memory>
-#include <new>
 #include <stdexcept>
 #include <vector>
 
 namespace {
 
-std::atomic<bool> counting_heap{false};
-std::atomic<uint64_t> allocation_count{0};
-std::atomic<uint64_t> deallocation_count{0};
-
-void count_deallocation(void *memory) noexcept {
-  if (memory != nullptr && counting_heap.load(std::memory_order_relaxed)) {
-    deallocation_count.fetch_add(1, std::memory_order_relaxed);
-  }
-}
-
-}
-
-void *operator new(std::size_t size) {
-  if (counting_heap.load(std::memory_order_relaxed)) {
-    allocation_count.fetch_add(1, std::memory_order_relaxed);
-  }
-  if (void *memory = std::malloc(size == 0 ? 1 : size)) {
-    return memory;
-  }
-  throw std::bad_alloc();
-}
-
-void *operator new[](std::size_t size) { return operator new(size); }
-void operator delete(void *memory) noexcept {
-  count_deallocation(memory);
-  std::free(memory);
-}
-void operator delete[](void *memory) noexcept {
-  count_deallocation(memory);
-  std::free(memory);
-}
-void operator delete(void *memory, std::size_t) noexcept {
-  count_deallocation(memory);
-  std::free(memory);
-}
-void operator delete[](void *memory, std::size_t) noexcept {
-  count_deallocation(memory);
-  std::free(memory);
-}
-
-namespace {
-
+using test_support::allocation_count;
+using test_support::counting_allocations;
+using test_support::deallocation_count;
+using test_support::throws;
 using vespera::AudioSession;
 using vespera::CloseResult;
 using vespera::Graph;
@@ -73,38 +34,9 @@ using vespera::ParameterToken;
 using vespera::RecoveryReason;
 using vespera::SessionState;
 
-int failures = 0;
-const char *current_test = "";
 std::filesystem::path gain_module;
 std::filesystem::path probe_module;
 probe_control *probe = nullptr;
-
-#define CHECK(condition)                                                                           \
-  do {                                                                                             \
-    if (!(condition)) {                                                                            \
-      std::fprintf(stderr, "%s:%d: %s: CHECK(%s) failed\n", __FILE__, __LINE__, current_test,      \
-                   #condition);                                                                    \
-      ++failures;                                                                                  \
-    }                                                                                              \
-  } while (false)
-
-template <typename Exception, typename Function> bool throws(Function &&function) {
-  try {
-    function();
-  } catch (const Exception &) {
-    return true;
-  } catch (...) {
-    return false;
-  }
-  return false;
-}
-
-void reset_probe() {
-  CHECK(probe->live_instances == 0);
-  std::memset(probe, 0, sizeof(*probe));
-  probe->fail_prepare_instance = -1;
-  probe->fault_instance = -1;
-}
 
 int probe_ops(int32_t op, int32_t instance) {
   int count = 0;
@@ -116,30 +48,13 @@ int probe_ops(int32_t op, int32_t instance) {
   return count;
 }
 
+using Buffers = test_support::FakeBuffers;
+
 vespera::StreamConfig config(OutputMode mode = OutputMode::monitor, uint32_t graph_channels = 2) {
-  vespera::StreamConfig result;
-  result.backend_id = "fake";
-  result.device_id = "dev-a";
-  result.input_channel = 3;
-  result.output_channels = {2, 1};
-  result.output_mode = mode;
+  vespera::StreamConfig result = test_support::fake_stream_config(mode);
   result.graph_channels = graph_channels;
   return result;
 }
-
-struct Buffers {
-  std::vector<float> input;
-  std::vector<float> left;
-  std::vector<float> right;
-  explicit Buffers(uint32_t frames) : input(frames), left(frames, 9.0f), right(frames, 9.0f) {
-    for (uint32_t i = 0; i < frames; ++i) {
-      input[i] = 0.001f * static_cast<float>(i + 1);
-    }
-  }
-  ae_process_result run(uint32_t frames, uint64_t position) {
-    return fake_ae::invoke(input.data(), left.data(), right.data(), frames, position);
-  }
-};
 
 // A graph of `count` gain nodes, each applying `gain`.
 std::unique_ptr<Graph> gain_graph(float gain, uint32_t count = 1) {
@@ -686,7 +601,7 @@ void test_callback_never_touches_heap() {
         ParameterResult::accepted);
   session.request_graph_replacement(gain_graph(3.0f, 2), 300);
 
-  counting_heap.store(true);
+  counting_allocations.store(true);
   allocation_count.store(0);
   deallocation_count.store(0);
   const uint32_t sizes[] = {1, 63, 128, 256, 64, 64};
@@ -697,7 +612,7 @@ void test_callback_never_touches_heap() {
     position += frames;
   }
   ok = ok && buffers.run(32, position + 100) == AE_PROCESS_OK;
-  counting_heap.store(false);
+  counting_allocations.store(false);
   CHECK(ok);
   CHECK(allocation_count.load() == 0);
   CHECK(deallocation_count.load() == 0);
@@ -735,55 +650,42 @@ int main(int argc, char **argv) {
   }
   gain_module = std::filesystem::canonical(argv[1]);
   probe_module = std::filesystem::canonical(argv[2]);
-  void *library = dlopen(probe_module.c_str(), RTLD_NOW | RTLD_LOCAL);
-  if (library == nullptr) {
-    std::fprintf(stderr, "cannot open probe fixture: %s\n", dlerror());
+  probe = test_support::open_control<probe_control>(probe_module, PROBE_CONTROL_SYMBOL);
+  if (probe == nullptr) {
     return 2;
   }
-  const auto control = reinterpret_cast<probe_control_fn>(dlsym(library, PROBE_CONTROL_SYMBOL));
-  if (control == nullptr) {
-    std::fprintf(stderr, "probe fixture lacks %s\n", PROBE_CONTROL_SYMBOL);
-    return 2;
-  }
-  probe = control();
 
   // The destructor test deliberately leaks its callback state, so it runs last.
-  const std::pair<const char *, std::function<void()>> tests[] = {
-      {"publication_adoption_fade_and_retirement", test_publication_adoption_fade_and_retirement},
-      {"discontinuity_and_automation_during_fade", test_discontinuity_and_automation_during_fade},
-      {"rejections_leave_active_graph", test_rejections_leave_active_graph},
-      {"prepare_failure_leaves_active_graph", test_prepare_failure_leaves_active_graph},
-      {"latency_must_match", test_latency_must_match},
-      {"empty_replacement_is_dry_bypass", test_empty_replacement_is_dry_bypass},
-      {"variable_blocks_are_sample_continuous", test_variable_blocks_are_sample_continuous},
-      {"silent_output_still_fades_and_retires", test_silent_output_still_fades_and_retires},
-      {"incoming_failure_mid_fade_enters_recovery", test_incoming_failure_mid_fade_enters_recovery},
-      {"outgoing_failure_mid_fade_enters_recovery", test_outgoing_failure_mid_fade_enters_recovery},
-      {"stop_while_queued_cancels", test_stop_while_queued_cancels},
-      {"stop_mid_fade_commits", test_stop_mid_fade_commits},
-      {"close_mid_fade_commits_and_releases", test_close_mid_fade_commits_and_releases},
-      {"stop_failure_mid_fade_retains_both_graphs", test_stop_failure_mid_fade_retains_both_graphs},
-      {"mono_graph_duplicates_to_both_outputs", test_mono_graph_duplicates_to_both_outputs},
-      {"adapter_graph_channels", test_adapter_graph_channels},
-      {"callback_never_touches_heap", test_callback_never_touches_heap},
-      {"destructor_mid_fade_quarantines_both_graphs",
-       test_destructor_mid_fade_quarantines_both_graphs},
-  };
-  for (const auto &[name, test] : tests) {
-    current_test = name;
-    fake_ae::reset();
-    reset_probe();
-    try {
-      test();
-    } catch (const std::exception &error) {
-      std::fprintf(stderr, "%s: unexpected exception: %s\n", name, error.what());
-      ++failures;
-    }
-  }
-  if (failures != 0) {
-    std::fprintf(stderr, "%d check(s) failed\n", failures);
-    return 1;
-  }
-  std::printf("all live graph tests passed\n");
-  return 0;
+  return test_support::run_tests(
+      "live graph",
+      {
+          {"publication_adoption_fade_and_retirement",
+           test_publication_adoption_fade_and_retirement},
+          {"discontinuity_and_automation_during_fade",
+           test_discontinuity_and_automation_during_fade},
+          {"rejections_leave_active_graph", test_rejections_leave_active_graph},
+          {"prepare_failure_leaves_active_graph", test_prepare_failure_leaves_active_graph},
+          {"latency_must_match", test_latency_must_match},
+          {"empty_replacement_is_dry_bypass", test_empty_replacement_is_dry_bypass},
+          {"variable_blocks_are_sample_continuous", test_variable_blocks_are_sample_continuous},
+          {"silent_output_still_fades_and_retires", test_silent_output_still_fades_and_retires},
+          {"incoming_failure_mid_fade_enters_recovery",
+           test_incoming_failure_mid_fade_enters_recovery},
+          {"outgoing_failure_mid_fade_enters_recovery",
+           test_outgoing_failure_mid_fade_enters_recovery},
+          {"stop_while_queued_cancels", test_stop_while_queued_cancels},
+          {"stop_mid_fade_commits", test_stop_mid_fade_commits},
+          {"close_mid_fade_commits_and_releases", test_close_mid_fade_commits_and_releases},
+          {"stop_failure_mid_fade_retains_both_graphs",
+           test_stop_failure_mid_fade_retains_both_graphs},
+          {"mono_graph_duplicates_to_both_outputs", test_mono_graph_duplicates_to_both_outputs},
+          {"adapter_graph_channels", test_adapter_graph_channels},
+          {"callback_never_touches_heap", test_callback_never_touches_heap},
+          {"destructor_mid_fade_quarantines_both_graphs",
+           test_destructor_mid_fade_quarantines_both_graphs},
+      },
+      [] {
+        fake_ae::reset();
+        test_support::reset_probe(*probe);
+      });
 }

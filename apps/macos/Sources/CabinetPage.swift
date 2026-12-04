@@ -75,8 +75,9 @@ struct CabinetPage: View {
             ModulePanel(module: amp)
               .frame(width: size.width, height: size.height)
               .offset(
-                y: CabinetStackLayout.mountY - size.height
-                  * (1 - amp.cabinetPreviewHeight / amp.preferredViewSize.height)
+                y: CabinetStackLayout.mountY
+                  + (catalog.activeCabinet?.cabinetPanel?.layout.drop ?? 0)
+                  - size.height * (1 - amp.cabinetPreviewHeight / amp.preferredViewSize.height)
               )
               .allowsHitTesting(false)
           }
@@ -88,7 +89,12 @@ struct CabinetPage: View {
         .frame(width: geometry.size.width, height: geometry.size.height, alignment: .bottom)
       }
       BottomScrim()
-      HStack(spacing: 12) {
+      BrowsableCarousel(
+        modules: catalog.cabinets, selectedIndex: catalog.selectedIndex,
+        label: "Cabinet selection", browseTitle: "Browse cabinets",
+        disabledHint: catalog.locked ? "Unlink cabinet to choose another" : nil,
+        expanded: $expanded, onSelect: catalog.select
+      ) {
         Button(action: catalog.toggleEnabled) {
           CarouselControlIcon(name: "power")
             .frame(width: 56, height: 56).contentShape(Rectangle())
@@ -99,12 +105,7 @@ struct CabinetPage: View {
         .help(catalog.enabled ? "Bypass cabinet" : "Enable cabinet")
         .accessibilityLabel("Cabinet power")
         .accessibilityValue(catalog.enabled ? "On" : "Off")
-        BrowsableCarousel(
-          modules: catalog.cabinets, selectedIndex: catalog.selectedIndex,
-          label: "Cabinet selection", browseTitle: "Browse cabinets",
-          disabledHint: catalog.locked ? "Unlink cabinet to choose another" : nil,
-          expanded: $expanded, onSelect: catalog.select
-        )
+      } trailing: {
         Button(action: catalog.toggleLock) {
           CarouselControlIcon(name: catalog.locked ? "link" : "unlink")
             .frame(width: 56, height: 56).contentShape(Rectangle())
@@ -114,17 +115,11 @@ struct CabinetPage: View {
         .accessibilityLabel(
           catalog.locked ? "Unlink cabinet from amplifier" : "Link cabinet to amplifier")
       }
-      .padding(.bottom, 12)
     }
-    .background {
-      if expanded == nil, !catalog.locked {
-        CarouselScrollInput(
-          onStep: CarouselNavigation(
-            count: catalog.cabinets.count, selectedIndex: catalog.selectedIndex,
-            onSelect: catalog.select
-          ).step)
-      }
-    }
+    .carouselSwipe(
+      count: catalog.cabinets.count, selectedIndex: catalog.selectedIndex,
+      enabled: expanded == nil && !catalog.locked, onSelect: catalog.select
+    )
     .overlay(alignment: .top) {
       if let error = catalog.error {
         Text(error).statusMessage()

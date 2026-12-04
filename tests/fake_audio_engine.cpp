@@ -39,14 +39,23 @@ ae_process_result invoke(const float *input, float *left, float *right, uint32_t
                          uint64_t frame_position) {
   const float *inputs[] = {input};
   float *outputs[] = {left, right};
-  std::fill_n(left, frames, 0.0f);
-  std::fill_n(right, frames, 0.0f);
+  return invoke(inputs, 1, outputs, 2, frames, frame_position);
+}
+
+ae_process_result invoke(const float *const *inputs, uint32_t input_channels, float *const *outputs,
+                         uint32_t output_channels, uint32_t frames, uint64_t frame_position) {
+  const auto silence = [&] {
+    for (uint32_t c = 0; c < output_channels; ++c) {
+      std::fill_n(outputs[c], frames, 0.0f);
+    }
+  };
+  silence();
   ae_audio_block block{};
   block.struct_size = sizeof(block);
   block.inputs = inputs;
-  block.input_channels = 1;
+  block.input_channels = input_channels;
   block.outputs = outputs;
-  block.output_channels = 2;
+  block.output_channels = output_channels;
   block.frames = frames;
   block.stream_id = state.stream_id;
   block.configuration_generation = state.configuration_generation;
@@ -54,8 +63,7 @@ ae_process_result invoke(const float *input, float *left, float *right, uint32_t
   block.frame_position = frame_position;
   const ae_process_result result = state.process(state.user, &block);
   if (result != AE_PROCESS_OK) {
-    std::fill_n(left, frames, 0.0f);
-    std::fill_n(right, frames, 0.0f);
+    silence();
   }
   if (result == AE_PROCESS_FAILED) {
     state.last_result = AE_ERROR_PROCESSOR_FAILURE;

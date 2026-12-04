@@ -1,5 +1,8 @@
 #include <vespera/core_io.hpp>
 
+#include "support/allocation_counter.hpp"
+#include "support/check.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -8,53 +11,20 @@
 #include <cstdlib>
 #include <functional>
 #include <limits>
-#include <new>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace {
 
-std::atomic<bool> counting_allocations{false};
-std::atomic<uint64_t> allocation_count{0};
-
-}
-
-void *operator new(std::size_t size) {
-  if (counting_allocations.load(std::memory_order_relaxed)) {
-    allocation_count.fetch_add(1, std::memory_order_relaxed);
-  }
-  if (void *memory = std::malloc(size == 0 ? 1 : size)) {
-    return memory;
-  }
-  throw std::bad_alloc();
-}
-
-void *operator new[](std::size_t size) { return operator new(size); }
-void operator delete(void *memory) noexcept { std::free(memory); }
-void operator delete[](void *memory) noexcept { std::free(memory); }
-void operator delete(void *memory, std::size_t) noexcept { std::free(memory); }
-void operator delete[](void *memory, std::size_t) noexcept { std::free(memory); }
-
-namespace {
+using test_support::allocation_count;
+using test_support::counting_allocations;
 
 using vespera::CoreIoProcessor;
 using vespera::CoreIoSettings;
 using vespera::TransposeLatency;
 using Signal = std::vector<float>;
 using Channels = std::vector<Signal>;
-
-int failures = 0;
-const char *current_test = "";
-
-#define CHECK(condition)                                                                           \
-  do {                                                                                             \
-    if (!(condition)) {                                                                            \
-      std::fprintf(stderr, "%s:%d: %s: CHECK(%s) failed\n", __FILE__, __LINE__, current_test,      \
-                   #condition);                                                                    \
-      ++failures;                                                                                  \
-    }                                                                                              \
-  } while (false)
 
 constexpr double rate = 48000.0;
 constexpr uint32_t capacity = 512;
@@ -867,41 +837,34 @@ void test_no_allocations_after_prepare() {
   }
 }
 
-void run(const char *name, void (*test)()) {
-  current_test = name;
-  test();
-}
-
 }
 
 int main() {
-  run("settings_validation", test_settings_validation);
-  run("prepare_validation", test_prepare_validation);
-  run("reprepare_with_settings", test_reprepare_with_settings);
-  run("failed_prepare_preserves_state", test_failed_prepare_preserves_state);
-  run("process_argument_errors", test_process_argument_errors);
-  run("default_transparency", test_default_transparency);
-  run("fixed_latency_zero_transpose_is_exact_delay",
-      test_fixed_latency_zero_transpose_is_exact_delay);
-  run("transpose_spectrum", test_transpose_spectrum);
-  run("transpose_preserves_duration", test_transpose_preserves_duration);
-  run("transposed_impulse_support", test_transposed_impulse_support);
-  run("splice_search_is_bounded_across_rates", test_splice_search_is_bounded_across_rates);
-  run("transpose_at_768k", test_transpose_at_768k);
-  run("transpose_engage_and_release", test_transpose_engage_and_release);
-  run("channels_are_independent", test_channels_are_independent);
-  run("gains", test_gains);
-  run("gate", test_gate);
-  run("doubler", test_doubler);
-  run("invalid_settings_leave_state", test_invalid_settings_leave_state);
-  run("segmentation_invariance", test_segmentation_invariance);
-  run("non_finite_input", test_non_finite_input);
-  run("layout_change_resets", test_layout_change_resets);
-  run("no_allocations_after_prepare", test_no_allocations_after_prepare);
-  if (failures != 0) {
-    std::fprintf(stderr, "%d core IO check(s) failed\n", failures);
-    return 1;
-  }
-  std::puts("core IO tests passed");
-  return 0;
+  return test_support::run_tests(
+      "core IO",
+      {
+          {"settings_validation", test_settings_validation},
+          {"prepare_validation", test_prepare_validation},
+          {"reprepare_with_settings", test_reprepare_with_settings},
+          {"failed_prepare_preserves_state", test_failed_prepare_preserves_state},
+          {"process_argument_errors", test_process_argument_errors},
+          {"default_transparency", test_default_transparency},
+          {"fixed_latency_zero_transpose_is_exact_delay",
+           test_fixed_latency_zero_transpose_is_exact_delay},
+          {"transpose_spectrum", test_transpose_spectrum},
+          {"transpose_preserves_duration", test_transpose_preserves_duration},
+          {"transposed_impulse_support", test_transposed_impulse_support},
+          {"splice_search_is_bounded_across_rates", test_splice_search_is_bounded_across_rates},
+          {"transpose_at_768k", test_transpose_at_768k},
+          {"transpose_engage_and_release", test_transpose_engage_and_release},
+          {"channels_are_independent", test_channels_are_independent},
+          {"gains", test_gains},
+          {"gate", test_gate},
+          {"doubler", test_doubler},
+          {"invalid_settings_leave_state", test_invalid_settings_leave_state},
+          {"segmentation_invariance", test_segmentation_invariance},
+          {"non_finite_input", test_non_finite_input},
+          {"layout_change_resets", test_layout_change_resets},
+          {"no_allocations_after_prepare", test_no_allocations_after_prepare},
+      });
 }

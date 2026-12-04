@@ -6,7 +6,6 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
-#include <dlfcn.h>
 #include <map>
 #include <source_location>
 #include <stdexcept>
@@ -14,29 +13,25 @@
 #include <vector>
 
 #include "fixtures/shared_control.h"
+#include "support/check.hpp"
+#include "support/fixture_control.hpp"
 
 namespace {
 using vespera::Event;
 using vespera::Graph;
 using vespera::NodeId;
 
-void check(bool condition, std::source_location location = std::source_location::current()) {
-  if (!condition) {
-    throw std::runtime_error("shared engine check failed at line " +
-                             std::to_string(location.line()));
-  }
-}
+using test_support::check;
 
 std::map<std::string, std::string> paths;
 std::map<std::string, SharedFixtureStats *> stats;
 
 void load(const std::string &name, const char *path) {
-  void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-  check(handle != nullptr);
-  auto entry = reinterpret_cast<SharedFixtureStats *(*)()>(dlsym(handle, "shared_fixture_stats"));
-  check(entry != nullptr);
+  auto *fixture_stats =
+      test_support::open_control<SharedFixtureStats>(path, "shared_fixture_stats");
+  check(fixture_stats != nullptr);
   paths[name] = path;
-  stats[name] = entry();
+  stats[name] = fixture_stats;
 }
 
 void clear_stats() {

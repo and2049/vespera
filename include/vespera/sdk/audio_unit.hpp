@@ -289,7 +289,11 @@ struct RoutePin {
  *
  * Optional metadata is an array of vs_parameter_metadata. Discrete entries canonicalize setters,
  * events, shared assignments and state loads to the nearest step (halfway chooses the higher
- * step); wrappers export metadata_api through vespera_module_metadata_entry.
+ * step).
+ *
+ * VESPERA_AU_MODULE(Configuration) at namespace scope exports the module, state, parameter, shared
+ * and metadata entry points. A native-branch module also exports
+ * vespera_module_shared_branch_entry, returning shared_branch_api(version).
  *
  * A module whose rendering depends on its route through the host may declare route_parameter,
  * the id of a parameter ranging from 0 to routes - 1 (2 to 8 routes; discrete metadata, if any,
@@ -2122,6 +2126,14 @@ public:
     return &result;
   }
 
+  static const vs_module_shared_api *shared_entry(uint32_t requested) {
+    if constexpr (shared) {
+      return requested == VS_MODULE_SHARED_ABI_VERSION ? shared_api() : nullptr;
+    } else {
+      return nullptr;
+    }
+  }
+
   static const vs_module_shared_branch_api *shared_branch_api(uint32_t requested)
     requires native_branch
   {
@@ -2141,4 +2153,33 @@ public:
 };
 
 }
+
+#define VESPERA_AU_MODULE(...)                                                                     \
+  extern "C" VS_MODULE_EXPORT const vs_module_api *vespera_module_entry(uint32_t version) {        \
+    return version == VS_MODULE_ABI_VERSION ? &::vespera::sdk::AudioUnitModule<__VA_ARGS__>::api   \
+                                            : nullptr;                                             \
+  }                                                                                                \
+  extern "C" VS_MODULE_EXPORT const vs_module_state_api *vespera_module_state_entry(               \
+      uint32_t version) {                                                                          \
+    return version == VS_MODULE_STATE_ABI_VERSION                                                  \
+               ? &::vespera::sdk::AudioUnitModule<__VA_ARGS__>::state_api                          \
+               : nullptr;                                                                          \
+  }                                                                                                \
+  extern "C" VS_MODULE_EXPORT const vs_module_parameter_api *vespera_module_parameter_entry(       \
+      uint32_t version) {                                                                          \
+    return version == VS_MODULE_PARAMETER_ABI_VERSION                                              \
+               ? &::vespera::sdk::AudioUnitModule<__VA_ARGS__>::parameter_api                      \
+               : nullptr;                                                                          \
+  }                                                                                                \
+  extern "C" VS_MODULE_EXPORT const vs_module_shared_api *vespera_module_shared_entry(             \
+      uint32_t version) {                                                                          \
+    return ::vespera::sdk::AudioUnitModule<__VA_ARGS__>::shared_entry(version);                    \
+  }                                                                                                \
+  extern "C" VS_MODULE_EXPORT const vs_module_metadata_api *vespera_module_metadata_entry(         \
+      uint32_t version) {                                                                          \
+    return version == VS_MODULE_METADATA_ABI_VERSION                                               \
+               ? &::vespera::sdk::AudioUnitModule<__VA_ARGS__>::metadata_api                       \
+               : nullptr;                                                                          \
+  }
+
 #endif

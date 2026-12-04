@@ -1175,32 +1175,24 @@ void test_midi() {
 }
 
 int main() {
-  const std::pair<const char *, void (*)()> tests[] = {
-      {"descriptors", test_descriptors},
-      {"metadata", test_metadata},
-      {"scale", test_scale},
-      {"controls", test_controls},
-      {"lifecycle", test_lifecycle},
-      {"prepare rejections", test_prepare_rejections},
-      {"process rejections", test_process_rejections},
-      {"parameter values", test_parameter_values},
-      {"event accuracy", test_event_accuracy},
-      {"partitions and forms", test_partitions_and_forms},
-      {"exact bypass", test_exact_bypass},
-      {"custom bypass", test_custom_bypass},
-      {"sanitising", test_sanitising},
-      {"state", test_state},
-      {"state extra and migration", test_state_extra_and_migration},
-      {"tempo", test_tempo},
-      {"midi", test_midi},
-  };
-  for (const auto &[name, test] : tests) {
-    kit_test::current_test = name;
-    test();
-  }
-  if (kit_test::failures != 0) {
-    std::fprintf(stderr, "%d check(s) failed\n", kit_test::failures);
-    return 1;
-  }
-  return 0;
+  return test_support::run_tests("kit",
+                                 {
+                                     {"descriptors", test_descriptors},
+                                     {"metadata", test_metadata},
+                                     {"scale", test_scale},
+                                     {"controls", test_controls},
+                                     {"lifecycle", test_lifecycle},
+                                     {"prepare rejections", test_prepare_rejections},
+                                     {"process rejections", test_process_rejections},
+                                     {"parameter values", test_parameter_values},
+                                     {"event accuracy", test_event_accuracy},
+                                     {"partitions and forms", test_partitions_and_forms},
+                                     {"exact bypass", test_exact_bypass},
+                                     {"custom bypass", test_custom_bypass},
+                                     {"sanitising", test_sanitising},
+                                     {"state", test_state},
+                                     {"state extra and migration", test_state_extra_and_migration},
+                                     {"tempo", test_tempo},
+                                     {"midi", test_midi},
+                                 });
 }

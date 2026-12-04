@@ -424,13 +424,10 @@ Result read_manifest(const fs::path &package, std::vector<Target> &targets) {
       window_background(manifest, package, category, resources, findings);
   if (const auto placement = manifest.find("placement");
       placement != manifest.end() && !placement->is_null()) {
-    static const std::set<std::string> placements{"before-pre-fx", "before-amp", "before-cabinet",
-                                                  "after-cabinet", "after-eq",   "after-post-fx"};
     if (category && *category != "special-fx") {
       findings.fail("placement applies only to special-fx modules");
-    } else if (!placement->is_string() || !placements.count(placement->get<std::string>())) {
-      findings.fail("placement must be null or one of before-pre-fx, before-amp, before-cabinet, "
-                    "after-cabinet, after-eq, after-post-fx");
+    } else if (!placement->is_string() || !placements().count(placement->get<std::string>())) {
+      findings.fail(std::string("placement must be null or one of ") + placement_names);
     }
   }
   if (const auto former = manifest.find("formerCategories");

@@ -58,6 +58,10 @@ void reset();
 ae_process_result invoke(const float *input, float *left, float *right, uint32_t frames,
                          uint64_t frame_position);
 
+// The same for a stream opened with any number of physical inputs and outputs.
+ae_process_result invoke(const float *const *inputs, uint32_t input_channels, float *const *outputs,
+                         uint32_t output_channels, uint32_t frames, uint64_t frame_position);
+
 }
 
 #endif

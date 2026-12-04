@@ -1,6 +1,8 @@
 #include "app_audio_client.hpp"
 #include "fake_audio_engine.h"
 #include "offline_render.hpp"
+#include "support/check.hpp"
+#include "support/offline_io.hpp"
 #include "wav_file.hpp"
 
 #include <vespera/app_audio.h>
@@ -32,11 +34,8 @@ namespace fs = std::filesystem;
 std::string gain_module;
 fs::path directory;
 
-void check(bool condition, std::source_location location = std::source_location::current()) {
-  if (!condition) {
-    throw std::runtime_error("reamp check failed at line " + std::to_string(location.line()));
-  }
-}
+using test_support::check;
+using test_support::read_wav;
 
 struct Bridge {
   const vs_app_audio_api *api = vespera_app_audio_entry(1);
@@ -111,15 +110,6 @@ void write_wav(const fs::path &path, uint32_t rate, const Channels &channels) {
   writer.close();
 }
 
-Channels read_wav(const fs::path &path, vespera::WavFormat &format) {
-  vespera::WavReader reader(path);
-  format = reader.format();
-  Channels result(format.channels, std::vector<float>(format.frames));
-  std::array<float *, 2> planes{result[0].data(), result.back().data()};
-  check(reader.read(planes.data(), format.frames) == format.frames);
-  return result;
-}
-
 // What the bridge should produce: a fresh gain graph through the live signal path.
 Channels direct_render(const Channels &input, uint32_t rate, const vespera::CoreIoSettings &io,
                        float gain, uint32_t block, double bpm) {
@@ -131,22 +121,8 @@ Channels direct_render(const Channels &input, uint32_t rate, const vespera::Core
   vespera::OfflineRenderer renderer(
       graph, {static_cast<double>(rate), block, static_cast<uint32_t>(input.size()), 2, bpm, io});
   Channels output(2);
-  size_t position = 0;
-  vespera::OfflineStream stream;
-  stream.read = [&](float *const *channels, uint64_t frames) {
-    const auto count = std::min<uint64_t>(frames, input[0].size() - position);
-    for (size_t c = 0; c < input.size(); ++c) {
-      std::copy_n(input[c].begin() + static_cast<std::ptrdiff_t>(position), count, channels[c]);
-    }
-    position += count;
-    return count;
-  };
-  stream.write = [&](const float *const *channels, uint64_t frames) {
-    for (size_t c = 0; c < 2; ++c) {
-      output[c].insert(output[c].end(), channels[c], channels[c] + frames);
-    }
-  };
-  check(vespera::render_aligned(renderer, stream) == vespera::OfflineRenderOutcome::finished);
+  check(vespera::render_aligned(renderer, test_support::channel_stream(input, output)) ==
+        vespera::OfflineRenderOutcome::finished);
   return output;
 }
 
@@ -377,17 +353,8 @@ void test_cancel_mid_render_and_live_audio() {
   write_text(output_path, "previous take");
   fake_ae::reset();
   Bridge bridge;
-  const Json live{{"audio",
-                   {{"backend", "fake"},
-                    {"inputDevice", "input-device"},
-                    {"outputDevice", "output-device"},
-                    {"inputChannels", {0}},
-                    {"outputChannels", {0, 1}},
-                    {"sampleRate", 48000},
-                    {"bufferSize", 128},
-                    {"monitor", true}}},
-                  {"globals", Json::object()},
-                  {"amp", amp(0.5f)}};
+  const Json live{
+      {"audio", bridge_test::fake_audio()}, {"globals", Json::object()}, {"amp", amp(0.5f)}};
   check(bridge.settled({{"op", "start"}, {"configuration", live}}).at("ok"));
   const auto config = configuration(Json::object());
   check(bridge.call(start(input_path, output_path, config, {{"blockSize", 1}})).at("ok"));

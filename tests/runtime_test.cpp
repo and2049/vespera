@@ -1,6 +1,10 @@
 #include <vespera/runtime.hpp>
 
 #include "fixtures/probe_control.h"
+#include "support/allocation_counter.hpp"
+#include "support/check.hpp"
+#include "support/fixture_control.hpp"
+#include "support/graph_buffers.hpp"
 
 #include <dlfcn.h>
 #include <unistd.h>
@@ -10,13 +14,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
 #include <iterator>
 #include <limits>
-#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -24,28 +26,11 @@
 
 namespace {
 
-std::atomic<bool> counting_allocations{false};
-std::atomic<uint64_t> allocation_count{0};
-
-}
-
-void *operator new(std::size_t size) {
-  if (counting_allocations.load(std::memory_order_relaxed)) {
-    allocation_count.fetch_add(1, std::memory_order_relaxed);
-  }
-  if (void *memory = std::malloc(size == 0 ? 1 : size)) {
-    return memory;
-  }
-  throw std::bad_alloc();
-}
-
-void *operator new[](std::size_t size) { return operator new(size); }
-void operator delete(void *memory) noexcept { std::free(memory); }
-void operator delete[](void *memory) noexcept { std::free(memory); }
-void operator delete(void *memory, std::size_t) noexcept { std::free(memory); }
-void operator delete[](void *memory, std::size_t) noexcept { std::free(memory); }
-
-namespace {
+using test_support::allocation_count;
+using test_support::counting_allocations;
+using test_support::current_test;
+using test_support::failures;
+using test_support::throws;
 
 // ABI version 1 parameter and event arrays have no element size, so their layout must not change.
 static_assert(sizeof(vs_parameter_event) == 12);
@@ -70,30 +55,6 @@ using vespera::GraphState;
 using vespera::NodeId;
 using vespera::NodeMetadata;
 
-int failures = 0;
-const char *current_test = "";
-
-#define CHECK(condition)                                                                           \
-  do {                                                                                             \
-    if (!(condition)) {                                                                            \
-      std::fprintf(stderr, "%s:%d: [%s] check failed: %s\n", __FILE__, __LINE__, current_test,     \
-                   #condition);                                                                    \
-      ++failures;                                                                                  \
-    }                                                                                              \
-  } while (0)
-
-template <typename Exception> bool throws(const std::function<void()> &action) {
-  try {
-    action();
-  } catch (const Exception &) {
-    return true;
-  } catch (const std::exception &error) {
-    std::fprintf(stderr, "[%s] unexpected exception type: %s\n", current_test, error.what());
-    return false;
-  }
-  return false;
-}
-
 struct Paths {
   fs::path gain;
   fs::path probe;
@@ -103,28 +64,12 @@ struct Paths {
 
 probe_control *probe = nullptr;
 
-void reset_probe() {
-  CHECK(probe->live_instances == 0);
-  std::memset(probe, 0, sizeof(*probe));
-  probe->fail_prepare_instance = -1;
-  probe->fault_instance = -1;
-}
+void reset_probe() { test_support::reset_probe(*probe); }
 
 bool near(float a, float b) { return std::fabs(a - b) <= 1e-6f; }
 
-struct Buffers {
-  Buffers(uint32_t channels, uint32_t frames)
-      : input(channels, std::vector<float>(frames)), output(channels, std::vector<float>(frames)) {
-    for (uint32_t c = 0; c < channels; ++c) {
-      in_ptrs.push_back(input[c].data());
-      out_ptrs.push_back(output[c].data());
-    }
-  }
-
-  Block block(uint32_t frames, uint64_t position = 0, uint32_t flags = 0) const {
-    return Block{in_ptrs.data(), out_ptrs.data(), static_cast<uint32_t>(in_ptrs.size()),
-                 frames,         position,        flags};
-  }
+struct Buffers : test_support::GraphBuffers {
+  using GraphBuffers::GraphBuffers;
 
   void fill_input(float value) {
     for (auto &channel : input) {
@@ -148,11 +93,6 @@ struct Buffers {
     }
     return true;
   }
-
-  std::vector<std::vector<float>> input;
-  std::vector<std::vector<float>> output;
-  std::vector<const float *> in_ptrs;
-  std::vector<float *> out_ptrs;
 };
 
 Event event(NodeId node, uint32_t parameter, uint32_t offset, float value) {
@@ -1424,18 +1364,10 @@ int main(int argc, char **argv) {
   fs::remove_all(paths.temp);
   fs::create_directories(paths.temp);
 
-  void *probe_library = dlopen(paths.probe.c_str(), RTLD_NOW | RTLD_LOCAL);
-  if (probe_library == nullptr) {
-    std::fprintf(stderr, "cannot open probe fixture: %s\n", dlerror());
+  probe = test_support::open_control<probe_control>(paths.probe, PROBE_CONTROL_SYMBOL);
+  if (probe == nullptr) {
     return 2;
   }
-  const auto control =
-      reinterpret_cast<probe_control_fn>(dlsym(probe_library, PROBE_CONTROL_SYMBOL));
-  if (control == nullptr) {
-    std::fprintf(stderr, "probe fixture lacks %s\n", PROBE_CONTROL_SYMBOL);
-    return 2;
-  }
-  probe = control();
 
   const std::function<void(const Paths &)> tests[] = {
       test_unload_after_destroy,
@@ -1470,20 +1402,9 @@ int main(int argc, char **argv) {
       test_allocation_free_process,
   };
   for (const auto &test : tests) {
-    try {
-      test(paths);
-    } catch (const std::exception &error) {
-      std::fprintf(stderr, "[%s] unexpected exception: %s\n", current_test, error.what());
-      ++failures;
-    }
+    test_support::guard([&] { test(paths); });
   }
 
-  dlclose(probe_library);
   fs::remove_all(paths.temp);
-  if (failures != 0) {
-    std::fprintf(stderr, "%d runtime check(s) failed\n", failures);
-    return 1;
-  }
-  std::puts("runtime tests passed");
-  return 0;
+  return test_support::summary("runtime");
 }

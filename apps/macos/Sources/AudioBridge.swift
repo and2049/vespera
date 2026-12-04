@@ -20,8 +20,6 @@ enum BridgeOp: String {
   case tap
   case tempo
   case globals
-  case cancelCandidate
-  case renderGraph
   case record
   case reamp
 }
@@ -31,13 +29,13 @@ final class AudioBridge {
   private let api: UnsafePointer<vs_app_audio_api>
   private let instance: UnsafeMutableRawPointer
 
-  init(path: URL? = nil) throws {
+  init() throws {
     let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     let bundled = Bundle.main.executableURL?.deletingLastPathComponent()
       .appendingPathComponent("libvespera_app_audio.dylib")
     let url =
-      path ?? bundled.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
+      bundled.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
       ?? root.appendingPathComponent("build/debug/libvespera_app_audio.dylib")
     guard let library = dlopen(url.path, RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE) else {
       throw AmpError.message(

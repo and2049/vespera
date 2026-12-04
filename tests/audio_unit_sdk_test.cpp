@@ -1,6 +1,8 @@
 #include <vespera/instance_cache.hpp>
 #include <vespera/sdk/audio_unit.hpp>
 
+#include "support/check.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -12,11 +14,7 @@
 #include <thread>
 
 namespace {
-void check(bool condition, std::source_location location = std::source_location::current()) {
-  if (!condition) {
-    throw std::runtime_error("line " + std::to_string(location.line()));
-  }
-}
+using test_support::check;
 
 struct Configuration {
   static constexpr uint32_t type = kAudioUnitType_Effect;

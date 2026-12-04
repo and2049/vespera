@@ -173,7 +173,6 @@ final class TakeController: ObservableObject {
   @Published private(set) var lastTake: Take?
 
   let directory: URL
-  private let temporaryDirectory: URL
   private let defaults: UserDefaults
   private let prompts: Prompts
   private let request: ([String: Any]) throws -> Data
@@ -185,24 +184,20 @@ final class TakeController: ObservableObject {
   private let report: (Error) -> Void
   /// Information for the user that needs no action.
   private let notify: (String) -> Void
-  private let now: () -> Date
   private let files = FileManager.default
   private static let decoder = JSONDecoder()
 
   init(
-    directory: URL, temporaryDirectory: URL = FileManager.default.temporaryDirectory,
-    defaults: UserDefaults, prompts: Prompts,
+    directory: URL, defaults: UserDefaults, prompts: Prompts,
     request: @escaping ([String: Any]) throws -> Data,
     isAudioRunning: @escaping () -> Bool,
     configuration: @escaping () throws -> [String: Any],
     bpm: @escaping () -> Double,
     blockSize: @escaping () -> Int,
     report: @escaping (Error) -> Void,
-    notify: @escaping (String) -> Void,
-    now: @escaping () -> Date = Date.init
+    notify: @escaping (String) -> Void
   ) {
     self.directory = directory
-    self.temporaryDirectory = temporaryDirectory
     self.defaults = defaults
     self.prompts = prompts
     self.request = request
@@ -212,7 +207,6 @@ final class TakeController: ObservableObject {
     self.blockSize = blockSize
     self.report = report
     self.notify = notify
-    self.now = now
     if let data = defaults.data(forKey: Self.lastTakeKey),
       let take = try? JSONDecoder().decode(Take.self, from: data)
     {
@@ -346,7 +340,7 @@ final class TakeController: ObservableObject {
   }
 
   private func nextTakeURL() -> URL {
-    let name = Self.takeName(now())
+    let name = Self.takeName(Date())
     var url = directory.appendingPathComponent("\(name).wav")
     var counter = 2
     while files.fileExists(atPath: url.path) {
@@ -481,9 +475,9 @@ final class TakeController: ObservableObject {
   /// done, the user chooses where to keep it.
   func startReamp(_ source: URL) {
     guard !isReamping else { return }
-    let job = ReampJob(
-      source: source,
-      output: temporaryDirectory.appendingPathComponent("vespera reamp \(UUID().uuidString).wav"))
+    let output = files.temporaryDirectory.appendingPathComponent(
+      "vespera reamp \(UUID().uuidString).wav")
+    let job = ReampJob(source: source, output: output)
     do {
       guard files.fileExists(atPath: source.path) else {
         throw AmpError.message("\(source.lastPathComponent) no longer exists.")

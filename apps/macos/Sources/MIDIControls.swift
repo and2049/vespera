@@ -84,28 +84,6 @@ struct MIDIMapping: Identifiable, Codable, Equatable {
         ? min(1, max(0, current + (Int(number) == self.number ? -step : step))) : nil
     }
   }
-
-  /// `mappings` with each target of a Pre or Post FX instance (`<instance>/<module>/<parameter>`)
-  /// whose module is installed as a Special FX module retargeted to that module, and how many
-  /// changed. Parameter IDs are kept: the module binary is the same.
-  static func relocated(_ mappings: [MIDIMapping], special: Set<String>) -> (
-    mappings: [MIDIMapping], moved: Int
-  ) {
-    var moved = 0
-    let result = mappings.map { mapping in
-      guard let key = MIDITargetKey(storage: mapping.target),
-        key.slot.hasPrefix("pre-fx.") || key.slot.hasPrefix("post-fx."),
-        special.contains(key.moduleID)
-      else { return mapping }
-      var relocated = mapping
-      relocated.target =
-        MIDITargetKey(slot: "specialFX", moduleID: key.moduleID, parameterID: key.parameterID)
-        .storage
-      moved += 1
-      return relocated
-    }
-    return (result, moved)
-  }
 }
 
 final class MIDIMappingInput: @unchecked Sendable {
@@ -192,37 +170,33 @@ final class MIDIMappingInput: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     guard source != 0, source == self.source else { return }
-    do {
-      var packet = UnsafeRawPointer(packets).advanced(
-        by: MemoryLayout<MIDIPacketList>.offset(of: \.packet)!
-      ).assumingMemoryBound(to: MIDIPacket.self)
-      for _ in 0..<packets.pointee.numPackets {
-        do {
-          let data = UnsafeRawPointer(packet).advanced(
-            by: MemoryLayout<MIDIPacket>.offset(of: \.data)!
-          ).assumingMemoryBound(to: UInt8.self)
-          for byte in UnsafeBufferPointer(start: data, count: Int(packet.pointee.length)) {
-            if byte >= 0xf8 { continue }
-            if byte & 0x80 != 0 {
-              status = byte < 0xf0 ? byte : 0
-              bytes.removeAll(keepingCapacity: true)
-            } else if status != 0 {
-              bytes.append(byte)
-              let count = status & 0xe0 == 0xc0 ? 1 : 2
-              if bytes.count == count {
-                if messages.count < 256 && !overflowed {
-                  messages.append(
-                    Message(status: status, number: bytes[0], value: count == 2 ? bytes[1] : 0))
-                } else {
-                  overflowed = true
-                }
-                bytes.removeAll(keepingCapacity: true)
-              }
+    var packet = UnsafeRawPointer(packets).advanced(
+      by: MemoryLayout<MIDIPacketList>.offset(of: \.packet)!
+    ).assumingMemoryBound(to: MIDIPacket.self)
+    for _ in 0..<packets.pointee.numPackets {
+      let data = UnsafeRawPointer(packet).advanced(
+        by: MemoryLayout<MIDIPacket>.offset(of: \.data)!
+      ).assumingMemoryBound(to: UInt8.self)
+      for byte in UnsafeBufferPointer(start: data, count: Int(packet.pointee.length)) {
+        if byte >= 0xf8 { continue }
+        if byte & 0x80 != 0 {
+          status = byte < 0xf0 ? byte : 0
+          bytes.removeAll(keepingCapacity: true)
+        } else if status != 0 {
+          bytes.append(byte)
+          let count = status & 0xe0 == 0xc0 ? 1 : 2
+          if bytes.count == count {
+            if messages.count < 256 && !overflowed {
+              messages.append(
+                Message(status: status, number: bytes[0], value: count == 2 ? bytes[1] : 0))
+            } else {
+              overflowed = true
             }
+            bytes.removeAll(keepingCapacity: true)
           }
         }
-        packet = UnsafePointer(MIDIPacketNext(packet))
       }
+      packet = UnsafePointer(MIDIPacketNext(packet))
     }
   }
 }

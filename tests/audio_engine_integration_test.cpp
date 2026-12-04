@@ -2,8 +2,8 @@
 
 #include "fixtures/probe_control.h"
 #include "scripted_audio_backend.h"
-
-#include <dlfcn.h>
+#include "support/check.hpp"
+#include "support/fixture_control.hpp"
 
 #include <algorithm>
 #include <array>
@@ -26,6 +26,7 @@
 
 namespace {
 
+using test_support::throws;
 using vespera::AudioSession;
 using vespera::CloseResult;
 using vespera::DeviceStreamState;
@@ -35,31 +36,9 @@ using vespera::ParameterResult;
 using vespera::RecoveryReason;
 using vespera::SessionState;
 
-int failures = 0;
-const char *current_test = "";
 std::filesystem::path probe_module;
 std::filesystem::path gain_module;
 probe_control *probe = nullptr;
-
-#define CHECK(condition)                                                                           \
-  do {                                                                                             \
-    if (!(condition)) {                                                                            \
-      std::fprintf(stderr, "%s:%d: %s: CHECK(%s) failed\n", __FILE__, __LINE__, current_test,      \
-                   #condition);                                                                    \
-      ++failures;                                                                                  \
-    }                                                                                              \
-  } while (false)
-
-template <typename Exception, typename Function> bool throws(Function &&function) {
-  try {
-    function();
-  } catch (const Exception &) {
-    return true;
-  } catch (...) {
-    return false;
-  }
-  return false;
-}
 
 template <typename Function> std::optional<int32_t> audio_error(Function &&function) {
   try {
@@ -68,13 +47,6 @@ template <typename Function> std::optional<int32_t> audio_error(Function &&funct
     return error.code();
   }
   return std::nullopt;
-}
-
-void reset_probe() {
-  CHECK(probe->live_instances == 0);
-  std::memset(probe, 0, sizeof(*probe));
-  probe->fail_prepare_instance = -1;
-  probe->fault_instance = -1;
 }
 
 vespera::StreamConfig config(OutputMode mode = OutputMode::monitor) {
@@ -868,58 +840,42 @@ int main(int argc, char **argv) {
   }
   probe_module = std::filesystem::canonical(argv[1]);
   gain_module = std::filesystem::canonical(argv[2]);
-  void *library = dlopen(probe_module.c_str(), RTLD_NOW | RTLD_LOCAL);
-  if (library == nullptr) {
-    std::fprintf(stderr, "cannot open probe fixture: %s\n", dlerror());
+  probe = test_support::open_control<probe_control>(probe_module, PROBE_CONTROL_SYMBOL);
+  if (probe == nullptr) {
     return 2;
   }
-  const auto control = reinterpret_cast<probe_control_fn>(dlsym(library, PROBE_CONTROL_SYMBOL));
-  if (control == nullptr) {
-    std::fprintf(stderr, "probe fixture lacks %s\n", PROBE_CONTROL_SYMBOL);
-    return 2;
-  }
-  probe = control();
 
-  const std::pair<const char *, std::function<void()>> tests[] = {
-      {"engine_lifecycle_round_trip", test_engine_lifecycle_round_trip},
-      {"silent_output_is_cleared_while_graph_runs", test_silent_output_is_cleared_while_graph_runs},
-      {"negotiation_is_validated_by_engine", test_negotiation_is_validated_by_engine},
-      {"oversized_block_is_rejected_and_latched", test_oversized_block_is_rejected_and_latched},
-      {"varying_blocks_and_scheduled_events", test_varying_blocks_and_scheduled_events},
-      {"module_nan_latches_and_recovers",
-       [] { test_dsp_fault_latches_and_recovers(Fault::module_nan); }},
-      {"module_error_latches_and_recovers",
-       [] { test_dsp_fault_latches_and_recovers(Fault::module_error); }},
-      {"module_infinity_latches_and_recovers",
-       [] { test_dsp_fault_latches_and_recovers(Fault::module_infinity); }},
-      {"non_finite_input_plays_as_silence", test_non_finite_input_plays_as_silence},
-      {"device_fault_blocks_dispatch_and_restart", test_device_fault_blocks_dispatch_and_restart},
-      {"backend_start_stop_close_failures", test_backend_start_stop_close_failures},
-      {"live_replacement_preserves_engine_timeline",
-       test_live_replacement_preserves_engine_timeline},
-      {"seeded_live_transitions", test_seeded_live_transitions},
-      {"replacement_reclaims_queued_automation_capacity",
-       test_replacement_reclaims_queued_automation_capacity},
-      {"concurrent_replacement_retirement", test_concurrent_replacement_retirement},
-      {"stereo_input_round_trip", test_stereo_input_round_trip},
-      {"stereo_inputs_validated_by_engine", test_stereo_inputs_validated_by_engine},
-      {"stereo_crossfade_feeds_both_graphs", test_stereo_crossfade_feeds_both_graphs},
-  };
-  for (const auto &[name, test] : tests) {
-    current_test = name;
-    try {
-      scripted_ae::reset();
-      reset_probe();
-      test();
-    } catch (const std::exception &error) {
-      std::fprintf(stderr, "%s: unexpected exception: %s\n", name, error.what());
-      ++failures;
-    }
-  }
-  if (failures != 0) {
-    std::fprintf(stderr, "%d check(s) failed\n", failures);
-    return 1;
-  }
-  std::printf("all audio engine integration tests passed\n");
-  return 0;
+  return test_support::run_tests(
+      "audio engine integration",
+      {
+          {"engine_lifecycle_round_trip", test_engine_lifecycle_round_trip},
+          {"silent_output_is_cleared_while_graph_runs",
+           test_silent_output_is_cleared_while_graph_runs},
+          {"negotiation_is_validated_by_engine", test_negotiation_is_validated_by_engine},
+          {"oversized_block_is_rejected_and_latched", test_oversized_block_is_rejected_and_latched},
+          {"varying_blocks_and_scheduled_events", test_varying_blocks_and_scheduled_events},
+          {"module_nan_latches_and_recovers",
+           [] { test_dsp_fault_latches_and_recovers(Fault::module_nan); }},
+          {"module_error_latches_and_recovers",
+           [] { test_dsp_fault_latches_and_recovers(Fault::module_error); }},
+          {"module_infinity_latches_and_recovers",
+           [] { test_dsp_fault_latches_and_recovers(Fault::module_infinity); }},
+          {"non_finite_input_plays_as_silence", test_non_finite_input_plays_as_silence},
+          {"device_fault_blocks_dispatch_and_restart",
+           test_device_fault_blocks_dispatch_and_restart},
+          {"backend_start_stop_close_failures", test_backend_start_stop_close_failures},
+          {"live_replacement_preserves_engine_timeline",
+           test_live_replacement_preserves_engine_timeline},
+          {"seeded_live_transitions", test_seeded_live_transitions},
+          {"replacement_reclaims_queued_automation_capacity",
+           test_replacement_reclaims_queued_automation_capacity},
+          {"concurrent_replacement_retirement", test_concurrent_replacement_retirement},
+          {"stereo_input_round_trip", test_stereo_input_round_trip},
+          {"stereo_inputs_validated_by_engine", test_stereo_inputs_validated_by_engine},
+          {"stereo_crossfade_feeds_both_graphs", test_stereo_crossfade_feeds_both_graphs},
+      },
+      [] {
+        scripted_ae::reset();
+        test_support::reset_probe(*probe);
+      });
 }

@@ -1,13 +1,15 @@
 #include <vespera/audio_session.hpp>
 
 #include "fake_audio_engine.h"
+#include "support/allocation_counter.hpp"
+#include "support/check.hpp"
+#include "support/fake_session.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <limits>
@@ -19,28 +21,9 @@
 
 namespace {
 
-std::atomic<bool> counting_allocations{false};
-std::atomic<uint64_t> allocation_count{0};
-
-}
-
-void *operator new(std::size_t size) {
-  if (counting_allocations.load(std::memory_order_relaxed)) {
-    allocation_count.fetch_add(1, std::memory_order_relaxed);
-  }
-  if (void *memory = std::malloc(size == 0 ? 1 : size)) {
-    return memory;
-  }
-  throw std::bad_alloc();
-}
-
-void *operator new[](std::size_t size) { return operator new(size); }
-void operator delete(void *memory) noexcept { std::free(memory); }
-void operator delete[](void *memory) noexcept { std::free(memory); }
-void operator delete(void *memory, std::size_t) noexcept { std::free(memory); }
-void operator delete[](void *memory, std::size_t) noexcept { std::free(memory); }
-
-namespace {
+using test_support::allocation_count;
+using test_support::counting_allocations;
+using test_support::throws;
 
 using vespera::AudioSession;
 using vespera::CloseResult;
@@ -51,89 +34,18 @@ using vespera::ParameterToken;
 using vespera::RecoveryReason;
 using vespera::SessionState;
 
-int failures = 0;
-const char *current_test = "";
 std::filesystem::path gain_module;
 
-#define CHECK(condition)                                                                           \
-  do {                                                                                             \
-    if (!(condition)) {                                                                            \
-      std::fprintf(stderr, "%s:%d: %s: CHECK(%s) failed\n", __FILE__, __LINE__, current_test,      \
-                   #condition);                                                                    \
-      ++failures;                                                                                  \
-    }                                                                                              \
-  } while (false)
-
-template <typename Exception, typename Function> bool throws(Function &&function) {
-  try {
-    function();
-  } catch (const Exception &) {
-    return true;
-  } catch (...) {
-    return false;
-  }
-  return false;
-}
+using Buffers = test_support::FakeBuffers;
 
 vespera::StreamConfig config(OutputMode mode = OutputMode::silent) {
-  vespera::StreamConfig result;
-  result.backend_id = "fake";
-  result.device_id = "dev-a";
-  result.input_channel = 3;
-  result.output_channels = {2, 1};
-  result.output_mode = mode;
-  return result;
+  return test_support::fake_stream_config(mode);
 }
-
-struct Buffers {
-  std::vector<float> input;
-  std::vector<float> left;
-  std::vector<float> right;
-  explicit Buffers(uint32_t frames) : input(frames), left(frames, 9.0f), right(frames, 9.0f) {
-    for (uint32_t i = 0; i < frames; ++i) {
-      input[i] = 0.001f * static_cast<float>(i + 1);
-    }
-  }
-  ae_process_result run(uint32_t frames, uint64_t position) {
-    return fake_ae::invoke(input.data(), left.data(), right.data(), frames, position);
-  }
-};
 
 vespera::StreamConfig stereo_config(OutputMode mode = OutputMode::monitor) {
   vespera::StreamConfig result = config(mode);
   result.input_mode = vespera::InputMode::stereo;
   result.second_input_channel = 1;
-  return result;
-}
-
-// Mirrors fake_ae::invoke for a stream opened with two physical inputs.
-ae_process_result invoke_stereo(const float *left_input, const float *right_input, float *left,
-                                float *right, uint32_t frames, uint64_t position) {
-  auto &state = fake_ae::control();
-  const float *inputs[] = {left_input, right_input};
-  float *outputs[] = {left, right};
-  std::fill_n(left, frames, 0.0f);
-  std::fill_n(right, frames, 0.0f);
-  ae_audio_block block{};
-  block.struct_size = sizeof(block);
-  block.inputs = inputs;
-  block.input_channels = 2;
-  block.outputs = outputs;
-  block.output_channels = 2;
-  block.frames = frames;
-  block.stream_id = state.stream_id;
-  block.configuration_generation = state.configuration_generation;
-  block.run_generation = state.run_generation;
-  block.frame_position = position;
-  const ae_process_result result = state.process(state.user, &block);
-  if (result != AE_PROCESS_OK) {
-    std::fill_n(left, frames, 0.0f);
-    std::fill_n(right, frames, 0.0f);
-  }
-  if (result == AE_PROCESS_FAILED) {
-    state.last_result = AE_ERROR_PROCESSOR_FAILURE;
-    state.state = AE_STREAM_STATE_RECOVERY_REQUIRED;
-  }
   return result;
 }
 
@@ -150,34 +62,11 @@ struct StereoBuffers {
     }
   }
   ae_process_result run(uint32_t frames, uint64_t position) {
-    return invoke_stereo(left_input.data(), right_input.data(), left.data(), right.data(), frames,
-                         position);
+    const float *inputs[] = {left_input.data(), right_input.data()};
+    float *outputs[] = {left.data(), right.data()};
+    return fake_ae::invoke(inputs, 2, outputs, 2, frames, position);
   }
 };
-
-// Mirrors fake_ae::invoke for a stream opened with one physical output.
-ae_process_result invoke_mono_output(const float *const *inputs, uint32_t input_channels,
-                                     float *output, uint32_t frames, uint64_t position) {
-  auto &state = fake_ae::control();
-  float *outputs[] = {output};
-  std::fill_n(output, frames, 0.0f);
-  ae_audio_block block{};
-  block.struct_size = sizeof(block);
-  block.inputs = inputs;
-  block.input_channels = input_channels;
-  block.outputs = outputs;
-  block.output_channels = 1;
-  block.frames = frames;
-  block.stream_id = state.stream_id;
-  block.configuration_generation = state.configuration_generation;
-  block.run_generation = state.run_generation;
-  block.frame_position = position;
-  const ae_process_result result = state.process(state.user, &block);
-  if (result != AE_PROCESS_OK) {
-    std::fill_n(output, frames, 0.0f);
-  }
-  return result;
-}
 
 double rms_of(const std::vector<float> &samples, uint32_t begin, uint32_t end) {
   double sum = 0.0;
@@ -1045,8 +934,9 @@ std::vector<float> render_mono_device(uint32_t graph_channels, bool stereo_input
     const float *inputs[] = {left.data(), right.data()};
     counting_allocations.store(true);
     allocation_count.store(0);
-    const auto result = invoke_mono_output(inputs, stereo_input ? 2 : 1, output.data(), block,
-                                           static_cast<uint64_t>(index) * block);
+    float *outputs[] = {output.data()};
+    const auto result = fake_ae::invoke(inputs, stereo_input ? 2 : 1, outputs, 1, block,
+                                        static_cast<uint64_t>(index) * block);
     counting_allocations.store(false);
     CHECK(result == AE_PROCESS_OK);
     CHECK(allocation_count.load() == 0);
@@ -1186,64 +1076,54 @@ int main(int argc, char **argv) {
     return 2;
   }
   gain_module = argv[1];
-  const std::pair<const char *, std::function<void()>> tests[] = {
-      {"enumerate_copies_and_releases", test_enumerate_copies_and_releases},
-      {"probe", test_probe},
-      {"prepare_uses_explicit_request_and_negotiated_maximum",
-       test_prepare_uses_explicit_request_and_negotiated_maximum},
-      {"prepare_rejects_unusable_layout", test_prepare_rejects_unusable_layout},
-      {"silent_and_monitor_processing", test_silent_and_monitor_processing},
-      {"discontinuities", test_discontinuities},
-      {"stop_failure_retains_callback_state", test_stop_failure_retains_callback_state},
-      {"destructor_quarantines_unstoppable_callback",
-       test_destructor_quarantines_unstoppable_callback},
-      {"close_failure_is_retryable", test_close_failure_is_retryable},
-      {"destructor_after_close_failure_leaks_only_handles",
-       test_destructor_after_close_failure_leaks_only_handles},
-      {"start_quiescence_failure", test_start_quiescence_failure},
-      {"start_error_keeps_prepared", test_start_error_keeps_prepared},
-      {"poll_surfaces_stream_fault", test_poll_surfaces_stream_fault},
-      {"adapter_offline", test_adapter_offline},
-      {"adapter_planar_input", test_adapter_planar_input},
-      {"stereo_prepare_requests_two_inputs", test_stereo_prepare_requests_two_inputs},
-      {"stereo_configuration_rejected", test_stereo_configuration_rejected},
-      {"stereo_processing_keeps_channels_distinct", test_stereo_processing_keeps_channels_distinct},
-      {"doubler_has_no_effect_on_mono_output_device",
-       test_doubler_has_no_effect_on_mono_output_device},
-      {"meters_mono_intervals_and_varying_blocks", test_meters_mono_intervals_and_varying_blocks},
-      {"meters_stereo_separation_clip_and_silence", test_meters_stereo_separation_clip_and_silence},
-      {"parameter_immediate_and_offsets", test_parameter_immediate_and_offsets},
-      {"parameter_future_does_not_block_and_equal_order",
-       test_parameter_future_does_not_block_and_equal_order},
-      {"parameter_late_and_block_end", test_parameter_late_and_block_end},
-      {"parameter_capacity_includes_pending", test_parameter_capacity_includes_pending},
-      {"parameter_tokens_expire_on_stop_and_prepare",
-       test_parameter_tokens_expire_on_stop_and_prepare},
-      {"parameter_discontinuity_invalidates_timeline",
-       test_parameter_discontinuity_invalidates_timeline},
-      {"parameter_validation_and_metadata", test_parameter_validation_and_metadata},
-      {"parameter_not_applied_when_processing_fails",
-       test_parameter_not_applied_when_processing_fails},
-      {"parameter_processing_does_not_allocate", test_parameter_processing_does_not_allocate},
-      {"preset_capture_and_restore", test_preset_capture_and_restore},
-      {"preset_restore_rolls_back", test_preset_restore_rolls_back},
-      {"capture_requires_quiescence", test_capture_requires_quiescence},
-      {"parameter_values_require_quiescence", test_parameter_values_require_quiescence},
-  };
-  for (const auto &[name, test] : tests) {
-    current_test = name;
-    fake_ae::reset();
-    try {
-      test();
-    } catch (const std::exception &error) {
-      std::fprintf(stderr, "%s: unexpected exception: %s\n", name, error.what());
-      ++failures;
-    }
-  }
-  if (failures != 0) {
-    std::fprintf(stderr, "%d check(s) failed\n", failures);
-    return 1;
-  }
-  std::printf("all audio session tests passed\n");
-  return 0;
+  return test_support::run_tests(
+      "audio session",
+      {
+          {"enumerate_copies_and_releases", test_enumerate_copies_and_releases},
+          {"probe", test_probe},
+          {"prepare_uses_explicit_request_and_negotiated_maximum",
+           test_prepare_uses_explicit_request_and_negotiated_maximum},
+          {"prepare_rejects_unusable_layout", test_prepare_rejects_unusable_layout},
+          {"silent_and_monitor_processing", test_silent_and_monitor_processing},
+          {"discontinuities", test_discontinuities},
+          {"stop_failure_retains_callback_state", test_stop_failure_retains_callback_state},
+          {"destructor_quarantines_unstoppable_callback",
+           test_destructor_quarantines_unstoppable_callback},
+          {"close_failure_is_retryable", test_close_failure_is_retryable},
+          {"destructor_after_close_failure_leaks_only_handles",
+           test_destructor_after_close_failure_leaks_only_handles},
+          {"start_quiescence_failure", test_start_quiescence_failure},
+          {"start_error_keeps_prepared", test_start_error_keeps_prepared},
+          {"poll_surfaces_stream_fault", test_poll_surfaces_stream_fault},
+          {"adapter_offline", test_adapter_offline},
+          {"adapter_planar_input", test_adapter_planar_input},
+          {"stereo_prepare_requests_two_inputs", test_stereo_prepare_requests_two_inputs},
+          {"stereo_configuration_rejected", test_stereo_configuration_rejected},
+          {"stereo_processing_keeps_channels_distinct",
+           test_stereo_processing_keeps_channels_distinct},
+          {"doubler_has_no_effect_on_mono_output_device",
+           test_doubler_has_no_effect_on_mono_output_device},
+          {"meters_mono_intervals_and_varying_blocks",
+           test_meters_mono_intervals_and_varying_blocks},
+          {"meters_stereo_separation_clip_and_silence",
+           test_meters_stereo_separation_clip_and_silence},
+          {"parameter_immediate_and_offsets", test_parameter_immediate_and_offsets},
+          {"parameter_future_does_not_block_and_equal_order",
+           test_parameter_future_does_not_block_and_equal_order},
+          {"parameter_late_and_block_end", test_parameter_late_and_block_end},
+          {"parameter_capacity_includes_pending", test_parameter_capacity_includes_pending},
+          {"parameter_tokens_expire_on_stop_and_prepare",
+           test_parameter_tokens_expire_on_stop_and_prepare},
+          {"parameter_discontinuity_invalidates_timeline",
+           test_parameter_discontinuity_invalidates_timeline},
+          {"parameter_validation_and_metadata", test_parameter_validation_and_metadata},
+          {"parameter_not_applied_when_processing_fails",
+           test_parameter_not_applied_when_processing_fails},
+          {"parameter_processing_does_not_allocate", test_parameter_processing_does_not_allocate},
+          {"preset_capture_and_restore", test_preset_capture_and_restore},
+          {"preset_restore_rolls_back", test_preset_restore_rolls_back},
+          {"capture_requires_quiescence", test_capture_requires_quiescence},
+          {"parameter_values_require_quiescence", test_parameter_values_require_quiescence},
+      },
+      fake_ae::reset);
 }

@@ -60,7 +60,6 @@ struct SettingsMenuContent {
   let selection: String
 
   var grouped: Bool { options.contains { $0.group != nil } }
-  var selectedOption: SettingsOption? { options.first { $0.id == selection } }
 
   func resolved(_ level: SettingsMenuLevel) -> SettingsMenuLevel {
     if case .group(let name) = level, !options.contains(where: { $0.group == name }) {

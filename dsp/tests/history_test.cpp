@@ -2,54 +2,27 @@
 #include <vespera/dsp/history.hpp>
 #include <vespera/dsp/utility.hpp>
 
+#include "support.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <functional>
 #include <limits>
 #include <numbers>
-#include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace {
 
+using namespace test_support;
 using vespera::dsp::FractionalDelay;
 using vespera::dsp::HistoryBuffer;
 using vespera::dsp::HistoryConfig;
 using vespera::dsp::Interpolation;
 
-int failures = 0;
-const char *current_test = "";
-
-void check(bool condition, const char *expression, int line) {
-  if (!condition) {
-    ++failures;
-    std::fprintf(stderr, "%s:%d: %s failed\n", current_test, line, expression);
-  }
-}
-
-#define CHECK(expression) check((expression), #expression, __LINE__)
-
-bool near(double actual, double expected, double tolerance) {
-  return std::fabs(actual - expected) <= tolerance;
-}
-
-bool throws_invalid(const std::function<void()> &action) {
-  try {
-    action();
-  } catch (const std::invalid_argument &) {
-    return true;
-  }
-  return false;
-}
-
-constexpr double nan = std::numeric_limits<double>::quiet_NaN();
-constexpr double inf = std::numeric_limits<double>::infinity();
 constexpr double pi = std::numbers::pi;
 
 // Deterministic uniform noise, independent of the bench generator.
@@ -144,7 +117,7 @@ void history_rejects_invalid_configuration() {
   current_test = "history_rejects_invalid_configuration";
   CHECK(throws_invalid([] { HistoryBuffer{{1000.0, 16}}; }));
   CHECK(throws_invalid([] { HistoryBuffer{{768001.0, 16}}; }));
-  CHECK(throws_invalid([] { HistoryBuffer{{nan, 16}}; }));
+  CHECK(throws_invalid([] { HistoryBuffer{{qnan, 16}}; }));
   CHECK(throws_invalid([] { HistoryBuffer{{48000.0, 0}}; }));
   CHECK(
       throws_invalid([] { HistoryBuffer{{48000.0, vespera::dsp::maximum_history_samples + 1}}; }));
@@ -270,12 +243,12 @@ void history_matches_fractional_delay_bits() {
       delay = 0.0;
     }
     if (!delay_line.try_set_delay_samples(delay)) {
-      check(false, "try_set_delay_samples", __LINE__);
+      CHECK_MSG(false, "try_set_delay_samples");
     }
     buffer.push(sample);
     const float from_delay_line = delay_line.process(sample);
     const float from_history = buffer.read(delay);
-    check(from_history == from_delay_line, "bit-identical fractional delay output", __LINE__);
+    CHECK_MSG(from_history == from_delay_line, "bit-identical fractional delay output");
     buffer.advance();
   }
 }
@@ -356,8 +329,8 @@ void history_sine_response_matches_analytic_kernel() {
   const double delays[] = {3.25, 17.5, 40.125, 1281.5};
   for (const double frequency : frequencies) {
     const auto cycles = static_cast<std::size_t>(frequency * count / rate + 0.5);
-    check(static_cast<double>(cycles) * rate == frequency * static_cast<double>(count),
-          "coherent projection frequency", __LINE__);
+    CHECK_MSG(static_cast<double>(cycles) * rate == frequency * static_cast<double>(count),
+              "coherent projection frequency");
     const std::vector<float> signal = sine(frequency, rate, 0.7, 2 * count);
     for (const double delay : delays) {
       const double omega = 2.0 * pi * frequency / rate;
@@ -466,7 +439,7 @@ void history_support_boundaries_and_clamping() {
       CHECK(buffer.read(5.0, Interpolation::lagrange3) == 3.0f);
       CHECK(buffer.read(6.0, Interpolation::lagrange3) == 3.0f);
       CHECK(buffer.read(0.5, Interpolation::lagrange3) == 7.0f);
-      CHECK(buffer.read(nan) == 0.0f);
+      CHECK(buffer.read(qnan) == 0.0f);
       CHECK(buffer.read(inf, Interpolation::lagrange3) == 0.0f);
     }
     buffer.advance();
@@ -712,9 +685,9 @@ void history_block_partition_is_exact() {
       {1}, {2}, {3}, {16}, {64}, {511}, {1, 2, 3, 16, 64, 511, 1000, 1}};
   for (const std::vector<std::size_t> &blocks : partitions) {
     const std::vector<float> outputs = process_stream(blocks);
-    check(outputs.size() == reference.size(), "partition length", __LINE__);
+    CHECK_MSG(outputs.size() == reference.size(), "partition length");
     for (std::size_t i = 0; i < reference.size(); ++i) {
-      check(outputs[i] == reference[i], "bit-identical partition output", __LINE__);
+      CHECK_MSG(outputs[i] == reference[i], "bit-identical partition output");
     }
   }
 }
@@ -736,10 +709,5 @@ int main() {
   history_doppler_experiment();
   history_crossfaded_taps_experiment();
   history_block_partition_is_exact();
-  if (failures != 0) {
-    std::fprintf(stderr, "%d failure(s)\n", failures);
-    return 1;
-  }
-  std::puts("dsp history tests passed");
-  return 0;
+  return finish("history");
 }

@@ -80,11 +80,6 @@ struct Node {
   std::optional<Branch> branch;
 };
 
-uint64_t saturating_add(uint64_t a, uint64_t b) noexcept {
-  return b > std::numeric_limits<uint64_t>::max() - a ? std::numeric_limits<uint64_t>::max()
-                                                      : a + b;
-}
-
 // Reads a status report as untrusted data: an error code, an unknown kind or a message that is
 // not NUL-terminated UTF-8 becomes an error status describing the fault.
 ModuleStatus read_status(const Node &node) {
@@ -672,12 +667,12 @@ public:
           throw std::runtime_error(where + " needs an alignment delay longer than " +
                                    std::to_string(Graph::max_branch_delay_seconds) + " seconds");
         }
-        tail = std::max(saturating_add(tail, path.main_delay),
-                        saturating_add(timing.tail_frames, path.branch_delay));
+        tail = std::max(detail::saturating_add(tail, path.main_delay),
+                        detail::saturating_add(timing.tail_frames, path.branch_delay));
         latency = std::max(latency, branch_latency);
       } else {
         latency += timing.latency_frames;
-        tail = saturating_add(tail, timing.tail_frames);
+        tail = detail::saturating_add(tail, timing.tail_frames);
       }
       if (latency > std::numeric_limits<uint32_t>::max()) {
         abort_prepare(nodes_.size());

@@ -2,6 +2,7 @@
 // main thread a fresh instance's preparation lasts as long as its playback would, so that work
 // overlaps rendering before frame zero, and values the work reverts are given again.
 #include "fake_audio_unit.hpp"
+#include "support/check.hpp"
 
 #include <vespera/instance_cache.hpp>
 #include <vespera/sdk/audio_unit.hpp>
@@ -28,11 +29,7 @@ using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using vespera::sdk::MainThread;
 
-void check(bool condition, std::source_location location = std::source_location::current()) {
-  if (!condition) {
-    throw std::runtime_error("preparation check failed at line " + std::to_string(location.line()));
-  }
-}
+using test_support::check;
 
 struct Configuration {
   static constexpr uint32_t type = fake_au::type, subtype = fake_au::subtype,

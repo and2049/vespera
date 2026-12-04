@@ -3,6 +3,8 @@
 
 #include <vespera/module.h>
 
+#include "support/check.hpp"
+
 #include <algorithm>
 #include <bit>
 #include <cstdint>
@@ -11,17 +13,8 @@
 
 namespace kit_test {
 
-inline int failures = 0;
-inline const char *current_test = "";
-
-#define CHECK(condition)                                                                           \
-  do {                                                                                             \
-    if (!(condition)) {                                                                            \
-      std::fprintf(stderr, "%s:%d: [%s] check failed: %s\n", __FILE__, __LINE__,                   \
-                   ::kit_test::current_test, #condition);                                          \
-      ++::kit_test::failures;                                                                      \
-    }                                                                                              \
-  } while (0)
+using test_support::current_test;
+using test_support::failures;
 
 using Audio = std::vector<std::vector<float>>;
 

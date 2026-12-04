@@ -1,6 +1,7 @@
 #include <vespera/audio_session.hpp>
 
 #include "scripted_audio_backend.h"
+#include "support/check.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +16,7 @@
 
 namespace {
 
+using test_support::throws;
 using vespera::AudioSession;
 using vespera::CloseResult;
 using vespera::CoreIoSettings;
@@ -22,8 +24,6 @@ using vespera::OutputMode;
 using vespera::ParameterResult;
 using vespera::SessionState;
 
-int failures = 0;
-const char *current_test = "";
 std::filesystem::path gain_module;
 
 constexpr uint32_t kBlock = 64;
@@ -33,26 +33,6 @@ constexpr uint32_t kRampFrames = 960;
 constexpr uint32_t kDoublerFrames = 288;
 // 2 + (window + search) / 2 with a 960-frame window and 480-frame search range at 48 kHz.
 constexpr uint32_t kTransposeLatency = 722;
-
-#define CHECK(condition)                                                                           \
-  do {                                                                                             \
-    if (!(condition)) {                                                                            \
-      std::fprintf(stderr, "%s:%d: %s: CHECK(%s) failed\n", __FILE__, __LINE__, current_test,      \
-                   #condition);                                                                    \
-      ++failures;                                                                                  \
-    }                                                                                              \
-  } while (false)
-
-template <typename Exception, typename Function> bool throws(Function &&function) {
-  try {
-    function();
-  } catch (const Exception &) {
-    return true;
-  } catch (...) {
-    return false;
-  }
-  return false;
-}
 
 float linear(float db) {
   return static_cast<float>(std::pow(10.0, static_cast<double>(db) / 20.0));
@@ -934,45 +914,35 @@ int main(int argc, char **argv) {
   }
   gain_module = std::filesystem::canonical(argv[1]);
 
-  const std::pair<const char *, std::function<void()>> tests[] = {
-      {"legacy_defaults_are_bit_transparent", test_legacy_defaults_are_bit_transparent},
-      {"prepare_applies_configured_gains_exactly", test_prepare_applies_configured_gains_exactly},
-      {"prepared_update_takes_effect_at_start", test_prepared_update_takes_effect_at_start},
-      {"running_update_applies_at_block_boundary", test_running_update_applies_at_block_boundary},
-      {"malformed_settings_rejected_without_mutation",
-       test_malformed_settings_rejected_without_mutation},
-      {"post_core_output_meters", test_post_core_output_meters},
-      {"quiet_meter_rms", test_quiet_meter_rms},
-      {"output_gain_overflow_fails_safely", test_output_gain_overflow_fails_safely},
-      {"stereo_input_mode_is_per_channel", test_stereo_input_mode_is_per_channel},
-      {"gate_attenuates_quiet_signal", test_gate_attenuates_quiet_signal},
-      {"doubler_six_millisecond_impulse", test_doubler_six_millisecond_impulse},
-      {"doubler_enabled_while_running_settles_on_delay",
-       test_doubler_enabled_while_running_settles_on_delay},
-      {"timeline_discontinuity_resets_core_state", test_timeline_discontinuity_resets_core_state},
-      {"stop_start_resets_and_applies_queued_update",
-       test_stop_start_resets_and_applies_queued_update},
-      {"transpose_requires_fixed_latency_from_prepare",
-       test_transpose_requires_fixed_latency_from_prepare},
-      {"reprepare_switches_transpose_latency_policy",
-       test_reprepare_switches_transpose_latency_policy},
-      {"graph_replacement_keeps_core_controls", test_graph_replacement_keeps_core_controls},
-      {"core_updates_preserve_module_parity", test_core_updates_preserve_module_parity},
-  };
-  for (const auto &[name, test] : tests) {
-    current_test = name;
-    try {
-      scripted_ae::reset();
-      test();
-    } catch (const std::exception &error) {
-      std::fprintf(stderr, "%s: unexpected exception: %s\n", name, error.what());
-      ++failures;
-    }
-  }
-  if (failures != 0) {
-    std::fprintf(stderr, "%d check(s) failed\n", failures);
-    return 1;
-  }
-  std::printf("all core IO session tests passed\n");
-  return 0;
+  return test_support::run_tests(
+      "core IO session",
+      {
+          {"legacy_defaults_are_bit_transparent", test_legacy_defaults_are_bit_transparent},
+          {"prepare_applies_configured_gains_exactly",
+           test_prepare_applies_configured_gains_exactly},
+          {"prepared_update_takes_effect_at_start", test_prepared_update_takes_effect_at_start},
+          {"running_update_applies_at_block_boundary",
+           test_running_update_applies_at_block_boundary},
+          {"malformed_settings_rejected_without_mutation",
+           test_malformed_settings_rejected_without_mutation},
+          {"post_core_output_meters", test_post_core_output_meters},
+          {"quiet_meter_rms", test_quiet_meter_rms},
+          {"output_gain_overflow_fails_safely", test_output_gain_overflow_fails_safely},
+          {"stereo_input_mode_is_per_channel", test_stereo_input_mode_is_per_channel},
+          {"gate_attenuates_quiet_signal", test_gate_attenuates_quiet_signal},
+          {"doubler_six_millisecond_impulse", test_doubler_six_millisecond_impulse},
+          {"doubler_enabled_while_running_settles_on_delay",
+           test_doubler_enabled_while_running_settles_on_delay},
+          {"timeline_discontinuity_resets_core_state",
+           test_timeline_discontinuity_resets_core_state},
+          {"stop_start_resets_and_applies_queued_update",
+           test_stop_start_resets_and_applies_queued_update},
+          {"transpose_requires_fixed_latency_from_prepare",
+           test_transpose_requires_fixed_latency_from_prepare},
+          {"reprepare_switches_transpose_latency_policy",
+           test_reprepare_switches_transpose_latency_policy},
+          {"graph_replacement_keeps_core_controls", test_graph_replacement_keeps_core_controls},
+          {"core_updates_preserve_module_parity", test_core_updates_preserve_module_parity},
+      },
+      scripted_ae::reset);
 }

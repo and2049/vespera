@@ -1,6 +1,8 @@
 #include "offline_render.hpp"
 
 #include "fake_audio_engine.h"
+#include "support/check.hpp"
+#include "support/offline_io.hpp"
 
 #include <vespera/host_services.hpp>
 
@@ -19,6 +21,7 @@
 
 namespace {
 
+using test_support::throws;
 using vespera::CoreIoSettings;
 using vespera::Graph;
 using vespera::OfflineRenderer;
@@ -26,32 +29,10 @@ using vespera::OfflineRenderSettings;
 
 using Channels = std::vector<std::vector<float>>;
 
-int failures = 0;
-const char *current_test = "";
 std::filesystem::path gain_module;
 std::filesystem::path delay_module;
 std::filesystem::path unbounded_module;
 std::filesystem::path echo_module;
-
-#define CHECK(condition)                                                                           \
-  do {                                                                                             \
-    if (!(condition)) {                                                                            \
-      std::fprintf(stderr, "%s:%d: %s: CHECK(%s) failed\n", __FILE__, __LINE__, current_test,      \
-                   #condition);                                                                    \
-      ++failures;                                                                                  \
-    }                                                                                              \
-  } while (false)
-
-template <typename Exception, typename Function> bool throws(Function &&function) {
-  try {
-    function();
-  } catch (const Exception &) {
-    return true;
-  } catch (...) {
-    return false;
-  }
-  return false;
-}
 
 // Alternating loud and near-silent tone bursts with a little noise, so the gate opens and closes.
 std::vector<float> take(size_t frames, double rate, double hz, uint32_t seed) {
@@ -84,21 +65,7 @@ Channels render(Graph &graph, const OfflineRenderSettings &settings, const Chann
                 vespera::OfflineRenderOutcome *outcome = nullptr) {
   OfflineRenderer renderer(graph, settings);
   Channels output(renderer.output_channels());
-  size_t position = 0;
-  vespera::OfflineStream stream;
-  stream.read = [&](float *const *channels, uint64_t frames) {
-    const auto count = std::min<uint64_t>(frames, input[0].size() - position);
-    for (size_t c = 0; c < input.size(); ++c) {
-      std::copy_n(input[c].begin() + static_cast<std::ptrdiff_t>(position), count, channels[c]);
-    }
-    position += count;
-    return count;
-  };
-  stream.write = [&](const float *const *channels, uint64_t frames) {
-    for (size_t c = 0; c < output.size(); ++c) {
-      output[c].insert(output[c].end(), channels[c], channels[c] + frames);
-    }
-  };
+  vespera::OfflineStream stream = test_support::channel_stream(input, output);
   stream.cancelled = std::move(cancelled);
   if (progress) {
     stream.progress = [&](uint64_t written) { progress->push_back(written); };
@@ -252,22 +219,10 @@ void test_matches_live_session() {
     session.prepare(config);
     session.start();
     Channels heard(2, std::vector<float>(frames));
-    auto &state = fake_ae::control();
     for (size_t offset = 0; offset < frames; offset += 128) {
       const float *inputs[] = {input[0].data() + offset, input[channels - 1].data() + offset};
       float *outputs[] = {heard[0].data() + offset, heard[1].data() + offset};
-      ae_audio_block block{};
-      block.struct_size = sizeof(block);
-      block.inputs = inputs;
-      block.input_channels = channels;
-      block.outputs = outputs;
-      block.output_channels = 2;
-      block.frames = 128;
-      block.stream_id = state.stream_id;
-      block.configuration_generation = state.configuration_generation;
-      block.run_generation = state.run_generation;
-      block.frame_position = offset;
-      CHECK(state.process(state.user, &block) == AE_PROCESS_OK);
+      CHECK(fake_ae::invoke(inputs, channels, outputs, 2, 128, offset) == AE_PROCESS_OK);
     }
     const auto latency = session.stream_info().core_io_latency_frames;
     CHECK(session.close() == vespera::CloseResult::closed);
@@ -574,33 +529,26 @@ int main(int argc, char **argv) {
   delay_module = argv[2];
   unbounded_module = argv[3];
   echo_module = argv[4];
-  const std::pair<const char *, void (*)()> tests[] = {
-      {"transparent_core_io_matches_graph_alone", test_transparent_core_io_matches_graph_alone},
-      {"core_io_matches_processor_and_graph_by_hand",
-       test_core_io_matches_processor_and_graph_by_hand},
-      {"matches_live_session", test_matches_live_session},
-      {"block_size_independence", test_block_size_independence},
-      {"latency_alignment_and_tail", test_latency_alignment_and_tail},
-      {"unbounded_tail_is_capped", test_unbounded_tail_is_capped},
-      {"stereo_channels_stay_distinct", test_stereo_channels_stay_distinct},
-      {"progress_and_cancellation", test_progress_and_cancellation},
-      {"undeclared_tail_ends_at_last_audible_frame",
-       test_undeclared_tail_ends_at_last_audible_frame},
-      {"gaps_shorter_than_hold_keep_later_echoes", test_gaps_shorter_than_hold_keep_later_echoes},
-      {"gap_longer_than_hold_ends_render", test_gap_longer_than_hold_ends_render},
-      {"never_decaying_output_reaches_cap", test_never_decaying_output_reaches_cap},
-      {"cancel_during_extension", test_cancel_during_extension},
-      {"non_finite_input_processes_as_zero", test_non_finite_input_processes_as_zero},
-      {"rejects_invalid_settings_and_samples", test_rejects_invalid_settings_and_samples},
-  };
-  for (const auto &[name, test] : tests) {
-    current_test = name;
-    test();
-  }
-  if (failures != 0) {
-    std::fprintf(stderr, "%d offline render check(s) failed\n", failures);
-    return 1;
-  }
-  std::puts("offline render tests passed");
-  return 0;
+  return test_support::run_tests(
+      "offline render",
+      {
+          {"transparent_core_io_matches_graph_alone", test_transparent_core_io_matches_graph_alone},
+          {"core_io_matches_processor_and_graph_by_hand",
+           test_core_io_matches_processor_and_graph_by_hand},
+          {"matches_live_session", test_matches_live_session},
+          {"block_size_independence", test_block_size_independence},
+          {"latency_alignment_and_tail", test_latency_alignment_and_tail},
+          {"unbounded_tail_is_capped", test_unbounded_tail_is_capped},
+          {"stereo_channels_stay_distinct", test_stereo_channels_stay_distinct},
+          {"progress_and_cancellation", test_progress_and_cancellation},
+          {"undeclared_tail_ends_at_last_audible_frame",
+           test_undeclared_tail_ends_at_last_audible_frame},
+          {"gaps_shorter_than_hold_keep_later_echoes",
+           test_gaps_shorter_than_hold_keep_later_echoes},
+          {"gap_longer_than_hold_ends_render", test_gap_longer_than_hold_ends_render},
+          {"never_decaying_output_reaches_cap", test_never_decaying_output_reaches_cap},
+          {"cancel_during_extension", test_cancel_during_extension},
+          {"non_finite_input_processes_as_zero", test_non_finite_input_processes_as_zero},
+          {"rejects_invalid_settings_and_samples", test_rejects_invalid_settings_and_samples},
+      });
 }

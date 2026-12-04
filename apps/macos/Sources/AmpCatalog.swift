@@ -96,17 +96,6 @@ final class AmpCatalog: ObservableObject {
     }
   }
 
-  func index(offset: Int) -> Int {
-    guard !amps.isEmpty else { return 0 }
-    return ((selectedIndex + offset) % amps.count + amps.count) % amps.count
-  }
-
-  func offset(for index: Int) -> Int {
-    guard !amps.isEmpty else { return 0 }
-    let distance = (index - selectedIndex + amps.count) % amps.count
-    return distance > amps.count / 2 ? distance - amps.count : distance
-  }
-
   /// Selects an amp whose window background decodes and whose selection the audio side accepts;
   /// otherwise the selection stays and `error` says why.
   func select(_ index: Int) {
@@ -114,14 +103,11 @@ final class AmpCatalog: ObservableObject {
     do {
       let background = try backdrop(of: index)
       try onSelection?(amps[index])
-      if index != selectedIndex { activeAmp?.release() }
       selectedIndex = index
       show(background, of: index)
       error = nil
     } catch { self.error = error.localizedDescription }
   }
-
-  func step(_ direction: Int) { select(index(offset: direction)) }
 
   /// Takes a selection the audio side already processes, without calling `onSelection`. An amp
   /// whose background does not decode is still taken, over the plain window colour in its declared
@@ -129,7 +115,6 @@ final class AmpCatalog: ObservableObject {
   func restore(selecting index: Int) {
     guard amps.indices.contains(index) else { return }
     let background = Result { try self.backdrop(of: index) }
-    if index != selectedIndex { activeAmp?.release() }
     selectedIndex = index
     switch background {
     case .success(let backdrop):

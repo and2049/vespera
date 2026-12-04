@@ -3,6 +3,7 @@
 
 #include <bit>
 #include <cmath>
+#include <complex>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -27,6 +28,15 @@ inline const char *current_test = "";
     }                                                                                              \
   } while (false)
 
+#define CHECK_MSG(condition, message)                                                              \
+  do {                                                                                             \
+    if (!(condition)) {                                                                            \
+      std::fprintf(stderr, "%s:%d: %s: %s failed\n", __FILE__, __LINE__,                           \
+                   test_support::current_test, message);                                           \
+      ++test_support::failures;                                                                    \
+    }                                                                                              \
+  } while (false)
+
 #define CHECK_NEAR(actual, expected, tolerance)                                                    \
   do {                                                                                             \
     const double check_actual = (actual);                                                          \
@@ -38,6 +48,10 @@ inline const char *current_test = "";
       ++test_support::failures;                                                                    \
     }                                                                                              \
   } while (false)
+
+inline bool near(double actual, double expected, double tolerance) {
+  return std::fabs(actual - expected) <= tolerance;
+}
 
 template <typename Function> bool throws_invalid(Function &&function) {
   try {
@@ -99,6 +113,15 @@ inline std::vector<double> sine(std::size_t count, double rate, double frequency
         amplitude * std::sin(2.0 * std::numbers::pi * frequency * static_cast<double>(i) / rate);
   }
   return result;
+}
+
+inline std::complex<double> dtft(const std::vector<double> &signal, double normalized_frequency) {
+  std::complex<double> sum = 0.0;
+  for (std::size_t n = 0; n < signal.size(); ++n) {
+    sum += signal[n] *
+           std::polar(1.0, -2.0 * std::numbers::pi * normalized_frequency * static_cast<double>(n));
+  }
+  return sum;
 }
 
 inline std::vector<double> impulse(std::size_t count, double amplitude) {

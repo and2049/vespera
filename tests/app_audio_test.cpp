@@ -1,5 +1,7 @@
 #include "app_audio_client.hpp"
 #include "fake_audio_engine.h"
+#include "support/check.hpp"
+#include "support/virtual_midi_source.hpp"
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -13,29 +15,15 @@
 #include <vespera/app_audio.h>
 #ifdef __APPLE__
 #include <CoreMIDI/CoreMIDI.h>
-#include <mach/mach_time.h>
 #endif
 
 namespace {
 using Json = nlohmann::json;
-void check(bool condition, std::source_location location = std::source_location::current()) {
-  if (!condition) {
-    throw std::runtime_error("audio bridge check failed at line " +
-                             std::to_string(location.line()));
-  }
-}
-
-#ifdef __APPLE__
-// Reports CoreMIDI's status when client creation fails. A refused first client creation has been
-// seen to persist for the rest of the process (OSStatus -304), so retrying here does not help.
-OSStatus create_midi_client(CFStringRef name, MIDIClientRef &client) {
-  const auto status = MIDIClientCreate(name, nullptr, nullptr, &client);
-  if (status != noErr) {
-    std::fprintf(stderr, "MIDIClientCreate failed with OSStatus %d\n", static_cast<int>(status));
-  }
-  return status;
-}
-#endif
+using bridge_test::Affine;
+using bridge_test::affine_pedal;
+using bridge_test::GapChain;
+using bridge_test::placements;
+using test_support::check;
 
 struct SpecialFixtures {
   const char *amp;
@@ -46,13 +34,6 @@ struct SpecialFixtures {
   std::array<const char *, 9> midi;
 };
 
-constexpr std::array<const char *, 6> placements{"before-pre-fx", "before-amp", "before-cabinet",
-                                                 "after-cabinet", "after-eq",   "after-post-fx"};
-
-struct Affine {
-  float gain, offset;
-};
-
 // Special FX placement, ordering, validation, parameters, latency and Note MIDI fan-out. Every
 // pedal applies x * gain + offset, so the processing order is audible.
 void special_fx(const vs_app_audio_api *api, const SpecialFixtures &fixtures) {
@@ -60,69 +41,17 @@ void special_fx(const vs_app_audio_api *api, const SpecialFixtures &fixtures) {
   void *instance = api->create();
   check(instance != nullptr);
   auto send = [&](const Json &request) { return settled_audio_request(api, instance, request); };
-  auto pedal = [](const char *binary, const std::string &slot, Affine affine, float enabled = 1) {
-    return Json{{"slot", slot},
-                {"binary", binary},
-                {"parameters",
-                 {{{"id", 1}, {"value", enabled}},
-                  {{"id", 2}, {"value", affine.gain}},
-                  {{"id", 3}, {"value", affine.offset}}}}};
-  };
   auto special = [&](size_t index, const char *placement, Affine affine) {
-    auto result = pedal(fixtures.pedals[index],
-                        std::string("specialFX.test.special.") + char('a' + index), affine);
+    auto result = affine_pedal(fixtures.pedals[index],
+                               std::string("specialFX.test.special.") + char('a' + index), affine);
     if (placement) {
       result["placement"] = placement;
     }
     return result;
   };
-  const Affine pre{1.5f, .01f}, amp{2, 0}, cabinet{1.1f, .03f}, eq{.9f, .04f}, post{1.2f, .02f};
   const std::array<Affine, 3> specials{{{1.3f, .05f}, {.7f, .08f}, {1.6f, .02f}}};
-  Json neighbours{{"amp", {{"binary", fixtures.amp}, {"parameters", {{{"id", 1}, {"value", 2}}}}}},
-                  {"preFX", Json::array({pedal(fixtures.pedals[2], "pre-fx.0", pre)})},
-                  {"cabinet", Json::array({pedal(fixtures.pedals[2], "cabinet", cabinet)})},
-                  {"eq", Json::array({pedal(fixtures.pedals[2], "eq", eq)})},
-                  {"postFX", Json::array({pedal(fixtures.pedals[2], "post-fx.0", post)})}};
-  constexpr std::array<const char *, 5> sections{"preFX", "amp", "cabinet", "eq", "postFX"};
-  const std::array<Affine, 5> section_affine{pre, amp, cabinet, eq, post};
-  auto preset = [&](unsigned mask, const Json &special_fx) {
-    Json request{{"op", "preset"}, {"globals", Json::object()}, {"specialFX", special_fx}};
-    for (size_t s = 0; s < sections.size(); ++s) {
-      const bool present = mask & (1u << s);
-      if (std::string_view(sections[s]) == "amp") {
-        request["amp"] = present ? neighbours["amp"] : Json();
-      } else {
-        request[sections[s]] = present ? neighbours[sections[s]] : Json::array();
-      }
-    }
-    return request;
-  };
-  // The expected output for an input when each special (placement, affine) runs in its gap, the
-  // listed specials of one gap already in their expected order.
-  auto expected = [&](float x, unsigned mask,
-                      const std::vector<std::pair<size_t, Affine>> &gap_entries) {
-    for (size_t gap = 0; gap <= sections.size(); ++gap) {
-      for (const auto &[placement, affine] : gap_entries) {
-        if (placement == gap) {
-          x = x * affine.gain + affine.offset;
-        }
-      }
-      if (gap < sections.size() && (mask & (1u << gap))) {
-        x = x * section_affine[gap].gain + section_affine[gap].offset;
-      }
-    }
-    return x;
-  };
-  Json config{{"audio",
-               {{"backend", "fake"},
-                {"inputDevice", "input-device"},
-                {"outputDevice", "output-device"},
-                {"inputChannels", {0}},
-                {"outputChannels", {0, 1}},
-                {"sampleRate", 48000},
-                {"bufferSize", 128},
-                {"monitor", true}}},
-              {"globals", Json::object()}};
+  const GapChain chain(fixtures.amp, fixtures.pedals[2]);
+  Json config{{"audio", bridge_test::fake_audio()}, {"globals", Json::object()}};
   check(send({{"op", "start"}, {"configuration", config}}).at("ok"));
   std::array<float, 128> input{}, left{}, right{};
   input.fill(0.1f);
@@ -147,24 +76,25 @@ void special_fx(const vs_app_audio_api *api, const SpecialFixtures &fixtures) {
   const std::array<unsigned, 7> masks{31, 0, 31 & ~1u, 31 & ~2u, 31 & ~4u, 31 & ~8u, 31 & ~16u};
   for (size_t p = 0; p < placements.size(); ++p) {
     for (const auto mask : masks) {
-      check(send(preset(mask, Json::array({special(0, placements[p], specials[0])}))).at("ok"));
-      check(near(output(), expected(0.1f, mask, {{p, specials[0]}})));
+      check(
+          send(chain.preset(mask, Json::array({special(0, placements[p], specials[0])}))).at("ok"));
+      check(near(output(), chain.expected(0.1f, mask, {{p, specials[0]}})));
     }
   }
   // Every placement is distinguishable with all neighbours present.
   for (size_t p = 1; p < placements.size(); ++p) {
-    check(
-        !near(expected(0.1f, 31, {{p - 1, specials[0]}}), expected(0.1f, 31, {{p, specials[0]}})));
+    check(!near(chain.expected(0.1f, 31, {{p - 1, specials[0]}}),
+                chain.expected(0.1f, 31, {{p, specials[0]}})));
   }
 
   // Within one gap the bridge orders by slot, whatever the request order.
-  const auto ab = expected(0.1f, 31, {{2, specials[0]}, {2, specials[1]}});
-  check(!near(ab, expected(0.1f, 31, {{2, specials[1]}, {2, specials[0]}})));
+  const auto ab = chain.expected(0.1f, 31, {{2, specials[0]}, {2, specials[1]}});
+  check(!near(ab, chain.expected(0.1f, 31, {{2, specials[1]}, {2, specials[0]}})));
   for (const auto &request : {Json::array({special(0, "before-cabinet", specials[0]),
                                            special(1, "before-cabinet", specials[1])}),
                               Json::array({special(1, "before-cabinet", specials[1]),
                                            special(0, "before-cabinet", specials[0])})}) {
-    check(send(preset(31, request)).at("ok"));
+    check(send(chain.preset(31, request)).at("ok"));
     check(near(output(), ab));
   }
 
@@ -172,24 +102,25 @@ void special_fx(const vs_app_audio_api *api, const SpecialFixtures &fixtures) {
   const auto spread =
       Json::array({special(2, "after-post-fx", specials[2]), special(1, "after-eq", specials[1]),
                    special(0, "before-pre-fx", specials[0])});
-  check(send(preset(31, spread)).at("ok"));
+  check(send(chain.preset(31, spread)).at("ok"));
   const auto spread_output =
-      expected(0.1f, 31, {{0, specials[0]}, {4, specials[1]}, {5, specials[2]}});
+      chain.expected(0.1f, 31, {{0, specials[0]}, {4, specials[1]}, {5, specials[2]}});
   check(near(output(), spread_output));
 
   // The legacy bare slot without a placement runs after the cabinet, ahead of namespaced slots.
-  auto legacy = pedal(fixtures.pedals[2], "specialFX", specials[2]);
-  check(send(preset(31, Json::array({legacy}))).at("ok"));
-  check(near(output(), expected(0.1f, 31, {{3, specials[2]}})));
-  check(send(preset(31, Json::array({special(0, "after-cabinet", specials[0]), legacy}))).at("ok"));
-  check(near(output(), expected(0.1f, 31, {{3, specials[2]}, {3, specials[0]}})));
+  auto legacy = affine_pedal(fixtures.pedals[2], "specialFX", specials[2]);
+  check(send(chain.preset(31, Json::array({legacy}))).at("ok"));
+  check(near(output(), chain.expected(0.1f, 31, {{3, specials[2]}})));
+  check(send(chain.preset(31, Json::array({special(0, "after-cabinet", specials[0]), legacy})))
+            .at("ok"));
+  check(near(output(), chain.expected(0.1f, 31, {{3, specials[2]}, {3, specials[0]}})));
   auto null_placement = special(0, nullptr, specials[0]);
   null_placement["placement"] = nullptr;
-  check(send(preset(31, Json::array({null_placement}))).at("ok"));
-  check(near(output(), expected(0.1f, 31, {{3, specials[0]}})));
+  check(send(chain.preset(31, Json::array({null_placement}))).at("ok"));
+  check(near(output(), chain.expected(0.1f, 31, {{3, specials[0]}})));
 
   // Rejected requests leave the previous graph audible.
-  check(send(preset(31, spread)).at("ok"));
+  check(send(chain.preset(31, spread)).at("ok"));
   auto rejected = [&](const Json &request,
                       std::source_location location = std::source_location::current()) {
     check(!send(request).at("ok").get<bool>(), location);
@@ -199,40 +130,41 @@ void special_fx(const vs_app_audio_api *api, const SpecialFixtures &fixtures) {
                                 Json(true), Json::array({"after-eq"})}) {
     auto bad = special(0, nullptr, specials[0]);
     bad["placement"] = placement;
-    rejected(preset(31, Json::array({bad})));
+    rejected(chain.preset(31, Json::array({bad})));
   }
   for (const char *section : {"amp", "preFX", "cabinet", "eq", "postFX"}) {
-    auto request = preset(31, spread);
+    auto request = chain.preset(31, spread);
     auto &target = std::string_view(section) == "amp" ? request[section] : request[section][0];
     target["placement"] = "after-cabinet";
     rejected(request);
   }
   for (const char *slot : {"specialFX.", "pre-fx.0", "cabinet", "eq", ""}) {
-    rejected(preset(31, Json::array({pedal(fixtures.pedals[0], slot, specials[0])})));
+    rejected(chain.preset(31, Json::array({affine_pedal(fixtures.pedals[0], slot, specials[0])})));
   }
   for (const char *slot : {"specialFX", "specialFX.test.special.a"}) {
-    auto request = preset(31, Json::array());
-    request["postFX"] = Json::array({pedal(fixtures.pedals[0], slot, specials[0])});
+    auto request = chain.preset(31, Json::array());
+    request["postFX"] = Json::array({affine_pedal(fixtures.pedals[0], slot, specials[0])});
     rejected(request);
-    request = preset(31, Json::array());
+    request = chain.preset(31, Json::array());
     request["preFX"][0]["slot"] = slot;
     rejected(request);
   }
   auto twin = special(1, "after-eq", specials[1]);
   twin["slot"] = "specialFX.test.special.a";
-  rejected(preset(31, Json::array({special(0, "after-eq", specials[0]), twin})));
+  rejected(chain.preset(31, Json::array({special(0, "after-eq", specials[0]), twin})));
   auto declared = [&](size_t index, const char *slot) {
     auto result = special(index, "after-eq", specials[index]);
     result["module"] = "test.special.a";
     result["slot"] = slot;
     return result;
   };
-  rejected(preset(31, Json::array({declared(0, "specialFX.one"), declared(0, "specialFX.two")})));
+  rejected(
+      chain.preset(31, Json::array({declared(0, "specialFX.one"), declared(0, "specialFX.two")})));
   auto copy = special(0, "after-eq", specials[0]);
   copy["slot"] = "specialFX.copy";
-  rejected(preset(31, Json::array({special(0, "after-eq", specials[0]), copy})));
+  rejected(chain.preset(31, Json::array({special(0, "after-eq", specials[0]), copy})));
   copy["bypassed"] = true;
-  rejected(preset(31, Json::array({special(0, "after-eq", specials[0]), copy})));
+  rejected(chain.preset(31, Json::array({special(0, "after-eq", specials[0]), copy})));
   rejected({{"op", "specialFX"}, {"modules", Json::object()}});
 
   // Live and staged parameter updates address specials by slot.
@@ -244,9 +176,9 @@ void special_fx(const vs_app_audio_api *api, const SpecialFixtures &fixtures) {
   auto stops = control.stop_calls;
   check(parameter("specialFX.test.special.b", 2, 1.5f).at("ok"));
   check(control.open_calls == opens && control.stop_calls == stops);
-  check(near(
-      smoothed(),
-      expected(0.1f, 31, {{0, specials[0]}, {4, {1.5f, specials[1].offset}}, {5, specials[2]}})));
+  check(near(smoothed(),
+             chain.expected(
+                 0.1f, 31, {{0, specials[0]}, {4, {1.5f, specials[1].offset}}, {5, specials[2]}})));
   check(!parameter("specialFX.test.special.b", 2, 9).at("ok").get<bool>());
   check(!parameter("specialFX.test.special.missing", 2, 1).at("ok").get<bool>());
   check(!parameter("specialFX", 2, 1).at("ok").get<bool>());
@@ -255,13 +187,13 @@ void special_fx(const vs_app_audio_api *api, const SpecialFixtures &fixtures) {
   // one off rebuilds without it.
   check(parameter("specialFX.test.special.a", 1, 0).at("ok"));
   check(control.stop_calls == stops + 1);
-  check(near(smoothed(), expected(0.1f, 31, {{4, specials[1]}, {5, specials[2]}})));
+  check(near(smoothed(), chain.expected(0.1f, 31, {{4, specials[1]}, {5, specials[2]}})));
   check(parameter("specialFX.test.special.a", 2, 2).at("ok"));
-  check(near(smoothed(), expected(0.1f, 31, {{4, specials[1]}, {5, specials[2]}})));
+  check(near(smoothed(), chain.expected(0.1f, 31, {{4, specials[1]}, {5, specials[2]}})));
   check(parameter("specialFX.test.special.a", 1, 1).at("ok"));
-  check(
-      near(smoothed(),
-           expected(0.1f, 31, {{0, {2, specials[0].offset}}, {4, specials[1]}, {5, specials[2]}})));
+  check(near(smoothed(),
+             chain.expected(0.1f, 31,
+                            {{0, {2, specials[0].offset}}, {4, specials[1]}, {5, specials[2]}})));
   check(parameter("specialFX.test.special.a", 2, specials[0].gain).at("ok"));
   check(near(smoothed(), spread_output));
 
@@ -274,19 +206,16 @@ void special_fx(const vs_app_audio_api *api, const SpecialFixtures &fixtures) {
   check(raw({{"op", "specialFX"}, {"modules", moved}}).at("ok"));
   check(raw({{"op", "parameter"}, {"slot", "specialFX.test.special.c"}, {"id", 3}, {"value", .06f}})
             .at("ok"));
-  const auto settle_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  for (;;) {
-    const auto candidate = send({{"op", "status"}}).at("value").at("candidate");
-    check(candidate.at("state") != "failed");
-    if (candidate.at("state") == "ready" &&
-        candidate.at("generation") == candidate.at("activeGeneration")) {
-      break;
-    }
-    check(std::chrono::steady_clock::now() < settle_deadline);
-    std::this_thread::yield();
-  }
+  test_support::eventually(
+      [&] {
+        const auto candidate = send({{"op", "status"}}).at("value").at("candidate");
+        check(candidate.at("state") != "failed");
+        return candidate.at("state") == "ready" &&
+               candidate.at("generation") == candidate.at("activeGeneration");
+      },
+      std::chrono::seconds(10));
   auto moved_output = [&](float c_offset) {
-    return expected(0.1f, 31, {{1, {specials[2].gain, c_offset}}, {4, specials[0]}});
+    return chain.expected(0.1f, 31, {{1, {specials[2].gain, c_offset}}, {4, specials[0]}});
   };
   check(near(smoothed(), moved_output(.06f)));
   moved[1]["parameters"][2]["value"] = .06f;
@@ -320,66 +249,48 @@ void special_fx(const vs_app_audio_api *api, const SpecialFixtures &fixtures) {
   auto latency = [&]() {
     return send({{"op", "status"}}).at("value").at("latencyFrames").get<uint32_t>();
   };
-  check(send(preset(2, Json::array())).at("ok"));
+  check(send(chain.preset(2, Json::array())).at("ok"));
   const auto base_latency = latency();
   const Affine shared_a{2, 0}, shared_b{1, .1f};
-  const auto shared_ab = expected(0.1f, 2, {{1, shared_a}, {1, shared_b}});
+  const auto shared_ab = chain.expected(0.1f, 2, {{1, shared_a}, {1, shared_b}});
   for (const auto &request :
        {Json::array({shared(fixtures.shared_a, "specialFX.test.shared.a", "before-amp", shared_a),
                      shared(fixtures.shared_b, "specialFX.test.shared.b", "before-amp", shared_b)}),
         Json::array(
             {shared(fixtures.shared_b, "specialFX.test.shared.b", "before-amp", shared_b),
              shared(fixtures.shared_a, "specialFX.test.shared.a", "before-amp", shared_a)})}) {
-    check(send(preset(2, request)).at("ok"));
+    check(send(chain.preset(2, request)).at("ok"));
     check(near(output(), shared_ab));
     check(latency() == base_latency + 7);
   }
   opens = control.open_calls;
   stops = control.stop_calls;
   check(parameter("specialFX.test.shared.a", 1, 0).at("ok"));
-  check(near(output(), expected(0.1f, 2, {{1, shared_b}})));
+  check(near(output(), chain.expected(0.1f, 2, {{1, shared_b}})));
   check(parameter("specialFX.test.shared.a", 1, 1).at("ok"));
   check(near(output(), shared_ab));
   check(control.open_calls == opens && control.stop_calls == stops);
   check(latency() == base_latency + 7);
-  check(send(preset(2, Json::array({shared(fixtures.shared_a, "specialFX.test.shared.a",
-                                           "before-amp", shared_a),
-                                    shared(fixtures.shared_b, "specialFX.test.shared.b",
-                                           "before-cabinet", shared_b)})))
+  check(send(chain.preset(2, Json::array({shared(fixtures.shared_a, "specialFX.test.shared.a",
+                                                 "before-amp", shared_a),
+                                          shared(fixtures.shared_b, "specialFX.test.shared.b",
+                                                 "before-cabinet", shared_b)})))
             .at("ok"));
-  check(near(output(), expected(0.1f, 2, {{1, shared_a}, {2, shared_b}})));
+  check(near(output(), chain.expected(0.1f, 2, {{1, shared_a}, {2, shared_b}})));
   check(latency() == base_latency + 14);
-  check(send(preset(2, Json::array({shared(fixtures.shared_a, "specialFX.test.shared.a",
-                                           "before-amp", shared_a),
-                                    shared(fixtures.shared_lead, "specialFX.test.shared.lead",
-                                           "before-amp", shared_b)})))
+  check(send(chain.preset(2, Json::array({shared(fixtures.shared_a, "specialFX.test.shared.a",
+                                                 "before-amp", shared_a),
+                                          shared(fixtures.shared_lead, "specialFX.test.shared.lead",
+                                                 "before-amp", shared_b)})))
             .at("ok"));
   check(latency() == base_latency + 14);
 
 #ifdef __APPLE__
   // Note MIDI reaches every active MIDI-capable special in processing order, up to eight.
-  struct VirtualSource {
-    MIDIClientRef client = 0;
-    MIDIEndpointRef source = 0;
-    VirtualSource() {
-      check(create_midi_client(CFSTR("vespera bridge test"), client) == noErr);
-      check(MIDISourceCreate(client, CFSTR("vespera bridge source"), &source) == noErr);
-    }
-    ~VirtualSource() {
-      MIDIEndpointDispose(source);
-      MIDIClientDispose(client);
-    }
-  } virtual_source;
-  SInt32 source_id = 0;
-  check(MIDIObjectGetIntegerProperty(virtual_source.source, kMIDIPropertyUniqueID, &source_id) ==
-        noErr);
-  auto send_bytes = [&](const std::vector<uint8_t> &bytes) {
-    std::vector<std::byte> storage(bytes.size() + 1024);
-    auto *packets = reinterpret_cast<MIDIPacketList *>(storage.data());
-    check(MIDIPacketListAdd(packets, storage.size(), MIDIPacketListInit(packets),
-                            mach_absolute_time(), bytes.size(), bytes.data()) != nullptr);
-    check(MIDIReceived(virtual_source.source, packets) == noErr);
-  };
+  const test_support::VirtualMidiSource virtual_source(CFSTR("vespera bridge test"),
+                                                       CFSTR("vespera bridge source"));
+  const SInt32 source_id = virtual_source.id;
+  auto send_bytes = [&](const std::vector<uint8_t> &bytes) { virtual_source.send(bytes); };
   auto settles_at = [&](float value) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (std::chrono::steady_clock::now() < deadline) {
@@ -408,19 +319,19 @@ void special_fx(const vs_app_audio_api *api, const SpecialFixtures &fixtures) {
   };
   const std::vector<uint8_t> note_on{0x91, 64, 100}, note_off{0x81, 64, 0};
   auto special_a = special(0, "after-cabinet", specials[0]);
-  check(
-      send(preset(0, Json::array({midi(1, "before-pre-fx"), special_a, midi(2, "after-post-fx")})))
-          .at("ok"));
+  check(send(chain.preset(
+                 0, Json::array({midi(1, "before-pre-fx"), special_a, midi(2, "after-post-fx")})))
+            .at("ok"));
   check(send({{"op", "midi"}, {"source", source_id}, {"channel", 2}, {"slot", "specialFX"}})
             .at("ok"));
-  const float two_base = expected(0.1f, 0, {{3, specials[0]}});
+  const float two_base = chain.expected(0.1f, 0, {{3, specials[0]}});
   check(near(output(), two_base));
   send_bytes(note_on);
-  check(settles_at(expected(0.1f, 0, {{0, {1, .5f}}, {3, specials[0]}, {5, {1, .5f}}})));
+  check(settles_at(chain.expected(0.1f, 0, {{0, {1, .5f}}, {3, specials[0]}, {5, {1, .5f}}})));
   send_bytes(note_off);
   check(settles_at(two_base));
   send_bytes(note_on);
-  check(settles_at(expected(0.1f, 0, {{0, {1, .5f}}, {3, specials[0]}, {5, {1, .5f}}})));
+  check(settles_at(chain.expected(0.1f, 0, {{0, {1, .5f}}, {3, specials[0]}, {5, {1, .5f}}})));
   check(send({{"op", "midiPanic"}}).at("ok"));
   check(near(output(), two_base));
 
@@ -444,9 +355,9 @@ void special_fx(const vs_app_audio_api *api, const SpecialFixtures &fixtures) {
   check(stays_at(two_base));
 
   // No MIDI-capable special: nothing receives notes.
-  check(send(preset(0, Json::array({special_a}))).at("ok"));
+  check(send(chain.preset(0, Json::array({special_a}))).at("ok"));
   send_bytes(note_on);
-  check(stays_at(expected(0.1f, 0, {{3, specials[0]}})));
+  check(stays_at(chain.expected(0.1f, 0, {{3, specials[0]}})));
 
   // Nine MIDI specials: the last in processing order, here the bytewise-first slot placed after
   // Post FX behind a non-MIDI special, is left out.
@@ -454,20 +365,20 @@ void special_fx(const vs_app_audio_api *api, const SpecialFixtures &fixtures) {
   for (size_t index = 1; index < 9; ++index) {
     nine.push_back(midi(index, "before-pre-fx"));
   }
-  check(send(preset(0, nine)).at("ok"));
-  const float nine_base = expected(0.1f, 0, {{3, specials[0]}});
+  check(send(chain.preset(0, nine)).at("ok"));
+  const float nine_base = chain.expected(0.1f, 0, {{3, specials[0]}});
   check(near(output(), nine_base));
   send_bytes(note_on);
-  const float first_eight = expected(0.1f, 0, {{0, {1, 8 * .5f}}, {3, specials[0]}});
-  check(
-      !near(first_eight, expected(0.1f, 0, {{0, {1, 7 * .5f}}, {3, specials[0]}, {5, {1, .5f}}})));
+  const float first_eight = chain.expected(0.1f, 0, {{0, {1, 8 * .5f}}, {3, specials[0]}});
+  check(!near(first_eight,
+              chain.expected(0.1f, 0, {{0, {1, 7 * .5f}}, {3, specials[0]}, {5, {1, .5f}}})));
   check(settles_at(first_eight));
   check(stays_at(first_eight));
   check(send({{"op", "midiPanic"}}).at("ok"));
   check(near(output(), nine_base));
 
   // Disconnecting releases held notes and stops delivery.
-  check(send(preset(0, Json::array({midi(1, "before-amp")}))).at("ok"));
+  check(send(chain.preset(0, Json::array({midi(1, "before-amp")}))).at("ok"));
   send_bytes(note_on);
   check(settles_at(0.6f));
   check(send({{"op", "midi"}, {"source", 0}, {"channel", 2}, {"slot", "specialFX"}}).at("ok"));
@@ -528,15 +439,7 @@ int main(int argc, char **argv) {
                .get<bool>());
     check(send({{"op", "midi"}, {"source", 0}, {"channel", 16}, {"slot", "specialFX"}}).at("ok"));
     check(send({{"op", "midiPanic"}}).at("ok"));
-    Json config{{"audio",
-                 {{"backend", "fake"},
-                  {"inputDevice", "input-device"},
-                  {"outputDevice", "output-device"},
-                  {"inputChannels", {2}},
-                  {"outputChannels", {3, 0}},
-                  {"sampleRate", 48000},
-                  {"bufferSize", 128},
-                  {"monitor", true}}},
+    Json config{{"audio", bridge_test::fake_audio(Json::array({2}), Json::array({3, 0}))},
                 {"globals", Json::object()},
                 {"amp", {{"binary", argv[1]}, {"parameters", {{{"id", 1}, {"value", 2.0}}}}}}};
     check(send({{"op", "start"}, {"configuration", config}}).at("ok"));
@@ -575,17 +478,7 @@ int main(int argc, char **argv) {
     const float *inputs[] = {input.data()};
     float *outputs[] = {left.data()};
     const auto &control = fake_ae::control();
-    ae_audio_block block{};
-    block.struct_size = sizeof(block);
-    block.inputs = inputs;
-    block.outputs = outputs;
-    block.input_channels = 1;
-    block.output_channels = 1;
-    block.frames = 128;
-    block.stream_id = control.stream_id;
-    block.configuration_generation = control.configuration_generation;
-    block.run_generation = control.run_generation;
-    check(control.process(control.user, &block) == AE_PROCESS_OK);
+    check(fake_ae::invoke(inputs, 1, outputs, 1, 128, 0) == AE_PROCESS_OK);
     check(left[127] == 0.5f);
     auto pedal = [&](const char *slot, float gain, float offset) {
       return Json{{"slot", slot},

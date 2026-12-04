@@ -27,14 +27,12 @@ struct TakeStatus;
 
 class AudioError : public std::runtime_error {
 public:
-  AudioError(int32_t code, std::string operation, const std::string &detail);
+  AudioError(int32_t code, const std::string &operation, const std::string &detail);
 
   int32_t code() const noexcept { return code_; }
-  const std::string &operation() const noexcept { return operation_; }
 
 private:
   int32_t code_;
-  std::string operation_;
 };
 
 const char *audio_result_name(int32_t code) noexcept;

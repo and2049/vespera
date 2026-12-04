@@ -406,6 +406,7 @@ vs_result engine_apply(void *instance, const vs_shared_assignment *values, uint3
   return VS_OK;
 }
 
+#if SHARED_SERVICES
 vs_result attach(void *instance, const vs_host_services *services) {
   static_cast<Instance *>(instance)->services = services;
   return VS_OK;
@@ -413,6 +414,7 @@ vs_result attach(void *instance, const vs_host_services *services) {
 vs_result status(void *, vs_module_status *) { return VS_OK; }
 const vs_module_services_api services_api{sizeof(vs_module_services_api),
                                           VS_MODULE_SERVICES_ABI_VERSION, attach, status};
+#endif
 
 const vs_module_api api{sizeof(vs_module_api),
                         VS_MODULE_ABI_VERSION,

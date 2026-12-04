@@ -1,11 +1,12 @@
 #include <vespera/dsp/filters.hpp>
 #include <vespera/dsp/oversampling.hpp>
 
+#include "support.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <complex>
 #include <cstddef>
-#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <numbers>
@@ -16,22 +17,11 @@
 
 namespace {
 
+using namespace test_support;
 using vespera::dsp::Biquad;
 using vespera::dsp::BiquadCoefficients;
 using vespera::dsp::Oversampler;
 using vespera::dsp::OversamplingFactor;
-
-int failures = 0;
-const char *current_test = "";
-
-#define CHECK(condition)                                                                           \
-  do {                                                                                             \
-    if (!(condition)) {                                                                            \
-      std::fprintf(stderr, "%s:%d: %s: CHECK(%s) failed\n", __FILE__, __LINE__, current_test,      \
-                   #condition);                                                                    \
-      ++failures;                                                                                  \
-    }                                                                                              \
-  } while (false)
 
 #define CHECK_BELOW(actual, limit)                                                                 \
   do {                                                                                             \
@@ -51,25 +41,6 @@ constexpr double pi = std::numbers::pi;
 const auto identity = [](double x) noexcept { return x; };
 
 double db(double magnitude) { return 20.0 * std::log10(magnitude); }
-
-std::vector<double> noise(std::size_t count, std::uint32_t seed) {
-  std::vector<double> result(count);
-  std::uint32_t state = seed;
-  for (double &sample : result) {
-    state = state * 1664525u + 1013904223u;
-    sample = static_cast<double>(state >> 8) / static_cast<double>(1u << 24) * 2.0 - 1.0;
-  }
-  return result;
-}
-
-template <typename Function> bool throws_invalid(Function function) {
-  try {
-    function();
-  } catch (const std::invalid_argument &) {
-    return true;
-  }
-  return false;
-}
 
 void fft(std::vector<std::complex<double>> &data) {
   const std::size_t n = data.size();
@@ -538,13 +509,7 @@ int main() {
       {"nested_filter_rate_limits", test_nested_filter_rate_limits},
   };
   for (const auto &[name, test] : tests) {
-    current_test = name;
-    test();
+    run(name, test);
   }
-  if (failures != 0) {
-    std::fprintf(stderr, "%d failure(s)\n", failures);
-    return 1;
-  }
-  std::puts("all DSP oversampling tests passed");
-  return 0;
+  return finish("oversampling");
 }

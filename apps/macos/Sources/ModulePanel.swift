@@ -13,8 +13,6 @@ final class ModulePanelLease {
   }
   private let renderer: Renderer
 
-  convenience init?(module: LoadedModule) { try? self.init(loading: module) }
-
   init(loading module: LoadedModule) throws {
     self.module = module
     if let layout = module.layout {

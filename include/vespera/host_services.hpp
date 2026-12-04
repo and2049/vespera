@@ -97,8 +97,6 @@ public:
   HostServices(const HostServices &) = delete;
   HostServices &operator=(const HostServices &) = delete;
 
-  HostWorkMode mode() const noexcept { return options_.mode; }
-
   // A table for one instance. module names the instance in logs; resource_directory may be empty.
   std::shared_ptr<Client> client(std::shared_ptr<const void> owner, std::string module,
                                  std::string resource_directory);
@@ -198,7 +196,6 @@ public:
   const std::string &module() const noexcept { return module_; }
   // Reads and clears the VS_NOTIFY_* bits.
   uint32_t take_notices() noexcept { return notices_.exchange(0, std::memory_order_acq_rel); }
-  size_t open_works() const;
   // Progress a running work last reported, or a negative value.
   float progress() const;
   // Closes every work the module left open, disposing what the host holds.

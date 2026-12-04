@@ -8,7 +8,6 @@ struct PresetControls: View {
   static let defaultOption = "default"
   static let menuTitle = "Preset"
   @ObservedObject var presets: PresetController
-  @Environment(\.presetControlsPresentation) private var presentation
   @State private var expanded: String?
   @State private var showsActions = false
 
@@ -79,10 +78,6 @@ struct PresetControls: View {
       .padding(.vertical, 3)
       .frame(height: 42)
     }
-    .onAppear {
-      showsActions = presentation.actions
-      if presentation.menu { expanded = Self.menuTitle }
-    }
     .overlay(alignment: .bottomLeading) {
       if let error = presets.error {
         Text(error).statusMessage().foregroundStyle(Theme.warning)
@@ -126,23 +121,6 @@ struct PresetControls: View {
     .disabled(!enabled)
     .help(label)
     .accessibilityLabel(label)
-  }
-}
-
-/// The presentation preset controls start with: the action row, the open menu, or neither.
-struct PresetControlsPresentation {
-  var actions = false
-  var menu = false
-}
-
-private struct PresetControlsPresentationKey: EnvironmentKey {
-  static let defaultValue = PresetControlsPresentation()
-}
-
-extension EnvironmentValues {
-  var presetControlsPresentation: PresetControlsPresentation {
-    get { self[PresetControlsPresentationKey.self] }
-    set { self[PresetControlsPresentationKey.self] = newValue }
   }
 }
 

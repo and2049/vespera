@@ -926,11 +926,6 @@ bool HostServices::Client::inside_any() const noexcept {
 
 HostServices::Client::~Client() { close_all(); }
 
-size_t HostServices::Client::open_works() const {
-  std::lock_guard lock(services_->mutex_);
-  return work_count_;
-}
-
 float HostServices::Client::progress() const {
   std::lock_guard lock(services_->mutex_);
   float progress = -1.0f;

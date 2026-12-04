@@ -1,5 +1,7 @@
 #include <vespera/dsp/state_variable_filter.hpp>
 
+#include "support.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <complex>
@@ -7,65 +9,16 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <limits>
 #include <numbers>
 #include <span>
-#include <stdexcept>
 #include <utility>
 #include <vector>
 
 namespace {
 
+using namespace test_support;
 using vespera::dsp::StateVariableFilter;
 using Output = StateVariableFilter::Output;
-
-int failures = 0;
-const char *current_test = "";
-
-#define CHECK(condition)                                                                           \
-  do {                                                                                             \
-    if (!(condition)) {                                                                            \
-      std::fprintf(stderr, "%s:%d: %s: CHECK(%s) failed\n", __FILE__, __LINE__, current_test,      \
-                   #condition);                                                                    \
-      ++failures;                                                                                  \
-    }                                                                                              \
-  } while (false)
-
-#define CHECK_NEAR(actual, expected, tolerance)                                                    \
-  do {                                                                                             \
-    const double check_actual = (actual);                                                          \
-    const double check_expected = (expected);                                                      \
-    if (!(std::abs(check_actual - check_expected) <= (tolerance))) {                               \
-      std::fprintf(stderr, "%s:%d: %s: %s = %.12g, expected %.12g +/- %g\n", __FILE__, __LINE__,   \
-                   current_test, #actual, check_actual, check_expected,                            \
-                   static_cast<double>(tolerance));                                                \
-      ++failures;                                                                                  \
-    }                                                                                              \
-  } while (false)
-
-template <typename Function> bool throws_invalid(Function &&function) {
-  try {
-    function();
-  } catch (const std::invalid_argument &) {
-    return true;
-  } catch (...) {
-    return false;
-  }
-  return false;
-}
-
-constexpr double nan = std::numeric_limits<double>::quiet_NaN();
-constexpr double inf = std::numeric_limits<double>::infinity();
-
-std::vector<double> noise(std::size_t count, std::uint32_t seed) {
-  std::vector<double> result(count);
-  std::uint32_t state = seed;
-  for (double &sample : result) {
-    state = state * 1664525u + 1013904223u;
-    sample = static_cast<double>(state >> 8) / static_cast<double>(1u << 24) * 2.0 - 1.0;
-  }
-  return result;
-}
 
 enum class Band { low, band, high };
 
@@ -185,19 +138,19 @@ void check_outputs_match(const Output &actual, const Output &expected) {
 void test_rejects_invalid_controls() {
   CHECK(throws_invalid([] { StateVariableFilter f(7999.0, 100.0, 0.7); }));
   CHECK(throws_invalid([] { StateVariableFilter f(768001.0, 100.0, 0.7); }));
-  CHECK(throws_invalid([] { StateVariableFilter f(nan, 100.0, 0.7); }));
+  CHECK(throws_invalid([] { StateVariableFilter f(qnan, 100.0, 0.7); }));
   CHECK(throws_invalid([] { StateVariableFilter f(48000.0, 0.0, 0.7); }));
   CHECK(throws_invalid([] { StateVariableFilter f(48000.0, -1.0, 0.7); }));
   CHECK(throws_invalid([] { StateVariableFilter f(48000.0, 24000.0, 0.7); }));
   CHECK(throws_invalid([] { StateVariableFilter f(48000.0, inf, 0.7); }));
-  CHECK(throws_invalid([] { StateVariableFilter f(48000.0, nan, 0.7); }));
+  CHECK(throws_invalid([] { StateVariableFilter f(48000.0, qnan, 0.7); }));
   CHECK(throws_invalid([] { StateVariableFilter f(48000.0, 48000.0 * 0.4901, 0.7); }));
   CHECK(throws_invalid([] { StateVariableFilter f(48000.0, 48000.0 * 0.99e-5, 0.7); }));
   CHECK(throws_invalid([] { StateVariableFilter f(48000.0, 1000.0, 0.0); }));
   CHECK(throws_invalid([] { StateVariableFilter f(48000.0, 1000.0, -1.0); }));
   CHECK(throws_invalid([] { StateVariableFilter f(48000.0, 1000.0, 0.049); }));
   CHECK(throws_invalid([] { StateVariableFilter f(48000.0, 1000.0, 50.01); }));
-  CHECK(throws_invalid([] { StateVariableFilter f(48000.0, 1000.0, nan); }));
+  CHECK(throws_invalid([] { StateVariableFilter f(48000.0, 1000.0, qnan); }));
   CHECK(!throws_invalid([] { StateVariableFilter f(48000.0, 48000.0 * 0.49, 0.7); }));
   CHECK(!throws_invalid([] { StateVariableFilter f(48000.0, 48000.0 * 1.0e-5, 0.7); }));
   CHECK(!throws_invalid([] { StateVariableFilter f(48000.0, 1000.0, 0.05); }));
@@ -228,9 +181,9 @@ void test_try_set_rejection_leaves_state_unchanged() {
   StateVariableFilter filter(48000.0, 1000.0, 2.0);
   StateVariableFilter reference(48000.0, 1000.0, 2.0);
   const std::vector<double> input = noise(256, 2);
-  const double bad_cutoffs[] = {0.0, -1.0, 48000.0 * 0.5,    48000.0 * 0.4901,
-                                nan, inf,  48000.0 * 0.99e-5};
-  const double bad_qs[] = {0.0, -1.0, 0.049, 50.01, nan, inf};
+  const double bad_cutoffs[] = {0.0,  -1.0, 48000.0 * 0.5,    48000.0 * 0.4901,
+                                qnan, inf,  48000.0 * 0.99e-5};
+  const double bad_qs[] = {0.0, -1.0, 0.049, 50.01, qnan, inf};
   for (std::size_t i = 0; i < input.size(); ++i) {
     CHECK(!filter.try_set_cutoff(bad_cutoffs[i % 7]));
     CHECK(!filter.try_set_q(bad_qs[i % 6]));
@@ -589,7 +542,7 @@ void test_reset_clears_history() {
   }
 
   for (std::size_t i = 0; i < 4; ++i) {
-    (void)filter.process(nan);
+    (void)filter.process(qnan);
   }
   CHECK(std::isnan(filter.process(0.0).low));
   filter.reset();
@@ -652,13 +605,7 @@ int main() {
       {"stream_position_partition_invariance", test_stream_position_partition_invariance},
   };
   for (const auto &[name, test] : tests) {
-    current_test = name;
-    test();
+    run(name, test);
   }
-  if (failures != 0) {
-    std::fprintf(stderr, "%d failure(s)\n", failures);
-    return 1;
-  }
-  std::puts("all DSP state-variable filter tests passed");
-  return 0;
+  return finish("state-variable filter");
 }

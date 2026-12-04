@@ -89,10 +89,12 @@ extension ModuleManifest {
     guard rect.count == 4, finite(rect), rect[2] > 0, rect[3] > 0 else {
       throw fail(".artwork.rect", "must be [x, y, width, height] with a positive size")
     }
-    let artworkRect = CGRect(x: rect[0], y: rect[1], width: rect[2], height: rect[3])
-    guard artworkRect.intersects(CGRect(origin: .zero, size: CabinetPanelLayout.canvas)) else {
+    let declaredRect = CGRect(x: rect[0], y: rect[1], width: rect[2], height: rect[3])
+    guard declaredRect.intersects(CGRect(origin: .zero, size: CabinetPanelLayout.canvas)) else {
       throw fail(".artwork.rect", "lies outside the 1024×610 cabinet view")
     }
+    let drop = max(0, CabinetPanelLayout.canvas.height - declaredRect.maxY)
+    let artworkRect = declaredRect.offsetBy(dx: 0, dy: drop)
     guard panel.channels.count == 2 else { throw fail(".channels", "must list exactly two") }
     var channels: [CabinetPanelLayout.Channel] = []
     for (index, channel) in panel.channels.enumerated() {
@@ -118,7 +120,7 @@ extension ModuleManifest {
       channels.append(
         .init(
           title: title, accessibilityName: name, roles: roles,
-          speakerCenter: CGPoint(x: speaker.center[0], y: speaker.center[1]),
+          speakerCenter: CGPoint(x: speaker.center[0], y: speaker.center[1] + drop),
           speakerRadius: speaker.radius))
     }
     if channels[0].accessibilityName.lowercased() == channels[1].accessibilityName.lowercased() {
@@ -160,8 +162,8 @@ extension ModuleManifest {
       throw fail(".microphones", "must enable at least one entry")
     }
     return CabinetPanelLayout(
-      style: style, artwork: artworkURL, artworkRect: artworkRect, channels: channels,
-      microphones: microphones)
+      style: style, artwork: artworkURL, artworkRect: artworkRect, drop: drop,
+      channels: channels, microphones: microphones)
   }
 
   /// Rejects members the cabinet panel declaration does not define, so that a misspelt optional
@@ -262,6 +264,10 @@ struct CabinetPanelLayout {
   let style: Style
   let artwork: URL
   let artworkRect: CGRect
+  /// How far the cabinet sits below its declared position so that artwork shorter than the view
+  /// rests on the view's bottom edge. `artworkRect` and the speaker centres already include it;
+  /// the amp head standing on the cabinet moves down by the same amount.
+  let drop: CGFloat
   let channels: [Channel]
   let microphones: [Microphone]
 

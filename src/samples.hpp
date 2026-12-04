@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace vespera::detail {
 
@@ -16,6 +17,11 @@ inline bool finite_samples(const float *const *channels, uint32_t count, uint32_
     }
   }
   return true;
+}
+
+inline uint64_t saturating_add(uint64_t a, uint64_t b) noexcept {
+  return b > std::numeric_limits<uint64_t>::max() - a ? std::numeric_limits<uint64_t>::max()
+                                                      : a + b;
 }
 
 // Copies `count` planar channels, replacing every non-finite sample with zero. A destination may

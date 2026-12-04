@@ -12,6 +12,8 @@
 // other difference fails.
 #include "app_audio_client.hpp"
 #include "fake_audio_engine.h"
+#include "support/check.hpp"
+#include "support/offline_io.hpp"
 #include "take_recorder.hpp"
 #include "wav_file.hpp"
 
@@ -40,12 +42,8 @@ namespace fs = std::filesystem;
 using Json = nlohmann::json;
 using Channels = std::vector<std::vector<float>>;
 
-void check(bool condition, std::source_location location = std::source_location::current()) {
-  if (!condition) {
-    throw std::runtime_error("take reamp parity check failed at line " +
-                             std::to_string(location.line()));
-  }
-}
+using test_support::check;
+using test_support::read_wav;
 
 fs::path scratch;
 std::string gain_module;
@@ -101,15 +99,6 @@ void report(const char *label, const std::optional<Mismatch> &mismatch) {
   }
 }
 
-Channels read_wav(const fs::path &path, vespera::WavFormat &format) {
-  vespera::WavReader reader(path);
-  format = reader.format();
-  Channels result(format.channels, std::vector<float>(format.frames));
-  std::array<float *, 2> planes{result[0].data(), result.back().data()};
-  check(reader.read(planes.data(), format.frames) == format.frames);
-  return result;
-}
-
 Json read_json(fs::path path) {
   path.replace_extension(".json");
   std::ifstream file(path);
@@ -141,21 +130,9 @@ struct Bridge {
         block[c][f] = quiet ? 0.0f : signal(produced + f, c);
       }
     }
-    auto &control = fake_ae::control();
     const float *in[] = {block[0].data(), block[1].data()};
     float *device[] = {out[0].data(), out[1].data()};
-    ae_audio_block audio{};
-    audio.struct_size = sizeof(audio);
-    audio.inputs = in;
-    audio.input_channels = inputs;
-    audio.outputs = device;
-    audio.output_channels = 2;
-    audio.frames = frames;
-    audio.stream_id = control.stream_id;
-    audio.configuration_generation = control.configuration_generation;
-    audio.run_generation = control.run_generation;
-    audio.frame_position = position;
-    check(control.process(control.user, &audio) == AE_PROCESS_OK);
+    check(fake_ae::invoke(in, inputs, device, 2, frames, position) == AE_PROCESS_OK);
     for (uint32_t c = 0; c < 2; ++c) {
       output[c].insert(output[c].end(), out[c].begin(), out[c].begin() + frames);
     }
@@ -171,11 +148,8 @@ struct Bridge {
   }
 
   void wait_take() {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (status().at("recording").at("state") != "idle") {
-      check(std::chrono::steady_clock::now() < deadline);
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    test_support::eventually([&] { return status().at("recording").at("state") == "idle"; },
+                             std::chrono::seconds(30));
   }
 
   // Renders `input` through `configuration` and returns the export.
@@ -224,15 +198,7 @@ Json globals(float transpose = 0.0f) {
 // second gain as Pre FX.
 Json configuration(uint32_t inputs, const Json &global) {
   Json channels = inputs == 2 ? Json{0, 1} : Json{0};
-  return {{"audio",
-           {{"backend", "fake"},
-            {"inputDevice", "input-device"},
-            {"outputDevice", "output-device"},
-            {"inputChannels", channels},
-            {"outputChannels", {0, 1}},
-            {"sampleRate", rate},
-            {"bufferSize", 128},
-            {"monitor", true}}},
+  return {{"audio", bridge_test::fake_audio(channels, Json::array({0, 1}), rate)},
           {"globals", global},
           {"tempo", {{"bpm", 97.0}, {"enabled", false}, {"level", -18.0}}},
           {"amp", {{"binary", gain_module}, {"parameters", {{{"id", 1}, {"value", 1.5}}}}}},
