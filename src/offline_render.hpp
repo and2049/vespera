@@ -32,12 +32,15 @@ struct OfflineRenderSettings {
   // stage after it, producing two output channels. Absent: the graph alone, producing one output
   // channel per graph channel.
   std::optional<CoreIoSettings> core_io;
+  // The beat position of the first frame.
+  double start_beat = 0.0;
 };
 
 // Processes a populated graph block by block offline, reproducing the live session's signal
 // path apart from device I/O, metronome clicks, parameter and MIDI events. Every block is flagged
 // VS_PROCESS_OFFLINE, the first one also VS_PROCESS_DISCONTINUITY, and carries a tempo context
-// whose beat starts at zero. Non-finite input samples are processed as zero, as live input is.
+// whose beat starts at start_beat. Non-finite input samples are processed as zero, as live input
+// is.
 //
 // The constructor prepares the graph, which must be editing; the destructor releases it.
 // Construction throws std::invalid_argument for invalid settings and whatever Graph::prepare

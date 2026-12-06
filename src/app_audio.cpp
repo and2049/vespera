@@ -1084,7 +1084,8 @@ struct AppAudio {
   }
 
   // A take holds the raw device input from a block boundary after the start request to one
-  // after the stop request; closing or reopening the stream, or recovery, ends it. Its sidecar
+  // after the stop request, and with `processedPath` a second file of the processed output of
+  // the same blocks; closing or reopening the stream, or recovery, ends it. Its sidecar
   // records the active configuration when recording started.
   Json record(const Json &j) {
     const auto action = j.at("action").get<std::string>();
@@ -1104,6 +1105,12 @@ struct AppAudio {
     }
     TakeOptions options;
     options.path = path;
+    if (j.contains("processedPath")) {
+      options.processed_path = j.at("processedPath").get<std::string>();
+      if (!options.processed_path.is_absolute()) {
+        throw std::invalid_argument("Recording path must be absolute");
+      }
+    }
     options.configuration = active_configuration.dump();
     options.bpm = tempo.bpm;
     options.beat = session.beat_position();
@@ -1116,6 +1123,9 @@ struct AppAudio {
     Json result{{"state", to_string(take.state)}};
     if (take.has_take) {
       result["path"] = take.path.string();
+      if (!take.processed_path.empty()) {
+        result["processedPath"] = take.processed_path.string();
+      }
       result["frames"] = take.frames;
       result["sampleRate"] = take.sample_rate;
       result["channels"] = take.channels;
@@ -1331,6 +1341,7 @@ struct AppAudio {
     request.output = j.at("output").get<std::string>();
     request.core_io = core_settings(rig.value("globals", Json::object()));
     request.bpm = j.value("bpm", 120.0);
+    request.beat = j.value("beat", 0.0);
     request.block_size = j.value("blockSize", 128u);
     request.populate = [this, rig](Graph &graph) {
       populate(graph, rig, HostServices::create({HostWorkMode::synchronous, 0, false}));

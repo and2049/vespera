@@ -20,10 +20,11 @@ OfflineRenderer::OfflineRenderer(Graph &graph, const OfflineRenderSettings &sett
   if (!validate_tempo_settings(tempo)) {
     throw std::invalid_argument("Invalid offline render tempo");
   }
-  if (!std::isfinite(settings.sample_rate) || settings.sample_rate < 8000.0 ||
-      settings.block_size == 0 || settings.block_size > offline_render_max_block_size ||
-      settings.input_channels < 1 || settings.input_channels > 2 || settings.graph_channels < 1 ||
-      settings.graph_channels > 2 || settings.input_channels > settings.graph_channels) {
+  if (!std::isfinite(settings.start_beat) || !std::isfinite(settings.sample_rate) ||
+      settings.sample_rate < 8000.0 || settings.block_size == 0 ||
+      settings.block_size > offline_render_max_block_size || settings.input_channels < 1 ||
+      settings.input_channels > 2 || settings.graph_channels < 1 || settings.graph_channels > 2 ||
+      settings.input_channels > settings.graph_channels) {
     throw std::invalid_argument("Invalid offline render settings");
   }
   if (settings.core_io) {
@@ -82,7 +83,8 @@ void OfflineRenderer::process(const float *const *inputs, float *const *outputs,
   const vs_tempo_context timing{
       sizeof(vs_tempo_context), VS_TEMPO_VALID | (position_ == 0 ? VS_TEMPO_DISCONTINUITY : 0u),
       settings_.bpm,
-      static_cast<double>(position_) * settings_.bpm / (60.0 * settings_.sample_rate)};
+      settings_.start_beat +
+          static_cast<double>(position_) * settings_.bpm / (60.0 * settings_.sample_rate)};
   const auto at_frame = [&] { return std::to_string(position_); };
   const uint32_t input_channels = settings_.input_channels;
   const auto failed = [&](vs_result result) {

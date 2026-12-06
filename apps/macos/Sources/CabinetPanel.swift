@@ -37,49 +37,17 @@ struct ParameterReadout: KnobReadout {
   }
 }
 
-/// The values a cabinet panel shows, read from and written to the cabinet's control instance
-/// through `LoadedModule`, the path native panels and host-rendered layouts use.
+/// The values a cabinet panel shows.
 @MainActor
-final class CabinetPanelModel: ObservableObject {
-  let module: LoadedModule
+final class CabinetPanelModel: ParameterPanelModel {
   let panel: LoadedCabinetPanel
-  private let parameters: [UInt32: ModuleParameter]
-  @Published private(set) var values: [UInt32: Float] = [:]
 
   init(module: LoadedModule, panel: LoadedCabinetPanel) {
-    self.module = module
     self.panel = panel
-    parameters = Dictionary(uniqueKeysWithValues: module.parameters.map { ($0.id, $0) })
-    refresh()
+    super.init(module: module, ids: panel.layout.channels.flatMap { Array($0.roles.values) })
   }
 
   var channels: [CabinetPanelLayout.Channel] { panel.layout.channels }
-
-  /// Reads every value the panel shows, publishing only when one changed, so that polling
-  /// redraws the panel only for external changes such as MIDI or a preset load.
-  func refresh() {
-    var next: [UInt32: Float] = [:]
-    for channel in channels {
-      for id in channel.roles.values {
-        next[id] = (try? module.value(id)) ?? 0
-      }
-    }
-    if next != values { values = next }
-  }
-
-  func parameter(_ id: UInt32) -> ModuleParameter { parameters[id]! }
-
-  func value(_ id: UInt32) -> Float { values[id] ?? 0 }
-
-  func isOn(_ id: UInt32) -> Bool { value(id) >= 0.5 }
-
-  /// Sets a parameter as the module takes it; a rejected value leaves the panel showing the
-  /// value the module kept.
-  func set(_ id: UInt32, _ value: Float) {
-    let next = parameter(id).display.nearestValue(value)
-    if next != self.value(id) { try? module.setValue(id, next) }
-    refresh()
-  }
 
   func toggle(_ id: UInt32) { set(id, isOn(id) ? 0 : 1) }
 
@@ -246,7 +214,7 @@ struct CabinetPanelView: View {
     )
     .clipped()
     .coordinateSpace(name: Self.space)
-    .background { CabinetPanelPolling(model: model) }
+    .background { PanelPolling { [weak model] in model?.refresh() } }
     .accessibilityElement(children: .contain)
     .accessibilityLabel("\(model.module.name) microphones")
   }
@@ -422,18 +390,20 @@ private struct CabinetChannelControls: View {
   }
 }
 
-/// A channel's on/off switch with its caption, brighter while on.
-private struct PanelSwitch: View {
-  @ObservedObject var model: CabinetPanelModel
+/// A parameter's on/off switch with its caption, brighter while on.
+struct PanelSwitch: View {
+  @ObservedObject var model: ParameterPanelModel
   let id: UInt32
   let title: String
   let label: String
+  /// Pushes the switch to the trailing edge of the width the control is given.
+  var spread = true
 
   var body: some View {
     let on = model.isOn(id)
     CompactSwitch(
       title: title, enabled: Binding(get: { on }, set: { model.set(id, $0 ? 1 : 0) }),
-      spread: true
+      spread: spread
     )
     .font(Theme.font(UISize.compact.metrics.label_font_size))
     .foregroundStyle(on ? Theme.primary : Theme.secondary)
@@ -471,12 +441,11 @@ private struct PhaseButton: View {
 
 /// Refreshes the panel from its module while it is in a visible window, so MIDI, automation and
 /// preset changes show; like `NativeModulePanel`, polling pauses while the window is hidden.
-private struct CabinetPanelPolling: NSViewRepresentable {
-  let model: CabinetPanelModel
+/// Calls `refresh` thirty times a second while the window can be seen.
+struct PanelPolling: NSViewRepresentable {
+  let refresh: @MainActor () -> Void
 
-  func makeNSView(context: Context) -> Poller {
-    Poller(refresh: { [weak model] in model?.refresh() })
-  }
+  func makeNSView(context: Context) -> Poller { Poller(refresh: refresh) }
   func updateNSView(_ view: Poller, context: Context) {}
   static func dismantleNSView(_ view: Poller, coordinator: ()) { view.stop() }
 

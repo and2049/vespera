@@ -512,8 +512,9 @@ final class AudioController: ObservableObject {
       module.timing = moduleTiming
       module.onParameterChange = { [weak self, weak module] id, value in
         self?.rigEdited()
-        if let self, let module { self.specialFX.parameterChanged(module, id) }
-        guard let self, let module, self.state == .running, self.specialFX.isActive(module.id)
+        guard let self, let module else { return }
+        self.specialFX.parameterChanged(module, id)
+        guard try self.specialFX.parameterWillChange(module, id, value), self.state == .running
         else { return }
         try self.sendParameter(slot: SpecialFXCatalog.slot(module.id), id: id, value: value)
       }

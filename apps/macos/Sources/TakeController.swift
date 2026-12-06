@@ -27,6 +27,8 @@ struct RecordingStatus: Decodable, Equatable {
   let state: State
   /// Present while recording or finalizing, and kept for the last finished take while idle.
   var path: String? = nil
+  /// The take's processed file, for takes that record one.
+  var processedPath: String? = nil
   var frames: UInt64? = nil
   var sampleRate: UInt32? = nil
   var channels: UInt32? = nil
@@ -74,6 +76,8 @@ struct ReampStatus: Decodable, Equatable {
 /// A recorded input file and what the engine reported about it.
 struct Take: Codable, Equatable {
   let path: String
+  /// The processed output recorded with the input, when the take has one.
+  var processedPath: String? = nil
   var frames: UInt64 = 0
   var sampleRate: UInt32 = 0
   var channels: UInt32 = 0
@@ -82,7 +86,8 @@ struct Take: Codable, Equatable {
   var url: URL { URL(fileURLWithPath: path) }
   var duration: Double { sampleRate > 0 ? Double(frames) / Double(sampleRate) : 0 }
 
-  /// Duration, sample rate and channel layout, such as "0:42 · 48 kHz · Mono".
+  /// Duration, sample rate and channel layout, such as "0:42 · 48 kHz · Mono", ending in
+  /// "+ processed" for a take with a processed file.
   var summary: String {
     var parts = [TakeController.elapsed(duration)]
     if sampleRate > 0 {
@@ -96,6 +101,7 @@ struct Take: Codable, Equatable {
     case 2: parts.append("Stereo")
     default: parts.append("\(channels) channels")
     }
+    if processedPath != nil { parts.append("+ processed") }
     return parts.joined(separator: " · ")
   }
 
@@ -151,8 +157,9 @@ final class TakeController: ObservableObject {
   struct Prompts {
     /// A WAV file to render; nil cancels.
     var chooseInput: () -> URL?
-    /// Where to save a render, starting from a suggested file name; nil discards it.
-    var saveOutput: (String) -> URL?
+    /// Where to save a render, starting from a suggested file name in a suggested folder; nil
+    /// discards it.
+    var saveOutput: (String, URL) -> URL?
   }
 
   struct Message: Equatable {
@@ -161,6 +168,7 @@ final class TakeController: ObservableObject {
   }
 
   static let lastTakeKey = "takes.lastTake"
+  static let recordsProcessedKey = "takes.recordsProcessed"
 
   /// `~/Music/vespera/Takes`.
   static var standardDirectory: URL {
@@ -171,8 +179,12 @@ final class TakeController: ObservableObject {
   @Published private(set) var recording = Recording.idle
   @Published private(set) var reamp = Reamp.idle
   @Published private(set) var lastTake: Take?
+  /// Whether a new take also records the processed output beside the input.
+  @Published private(set) var recordsProcessed: Bool
 
+  /// Takes are written to a folder per local day inside this one.
   let directory: URL
+  private let now: () -> Date
   private let defaults: UserDefaults
   private let prompts: Prompts
   private let request: ([String: Any]) throws -> Data
@@ -195,9 +207,12 @@ final class TakeController: ObservableObject {
     bpm: @escaping () -> Double,
     blockSize: @escaping () -> Int,
     report: @escaping (Error) -> Void,
-    notify: @escaping (String) -> Void
+    notify: @escaping (String) -> Void,
+    now: @escaping () -> Date = Date.init
   ) {
     self.directory = directory
+    self.now = now
+    recordsProcessed = defaults.bool(forKey: Self.recordsProcessedKey)
     self.defaults = defaults
     self.prompts = prompts
     self.request = request
@@ -290,14 +305,33 @@ final class TakeController: ObservableObject {
 
   /// "Take YYYY-MM-DD HH.mm.ss" in local time.
   nonisolated static func takeName(_ date: Date) -> String {
+    "Take \(formatted(date, "yyyy-MM-dd HH.mm.ss"))"
+  }
+
+  /// The folder name for takes started on the local day of `date`: "YYYY-MM-DD".
+  nonisolated static func folderName(_ date: Date) -> String { formatted(date, "yyyy-MM-dd") }
+
+  private nonisolated static func formatted(_ date: Date, _ format: String) -> String {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "en_US_POSIX")
     formatter.calendar = Calendar(identifier: .gregorian)
-    formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
-    return "Take \(formatter.string(from: date))"
+    formatter.dateFormat = format
+    return formatter.string(from: date)
+  }
+
+  /// The processed file recorded with the take at `take`: "<take name> processed.wav" beside it.
+  nonisolated static func processedURL(for take: URL) -> URL {
+    take.deletingLastPathComponent().appendingPathComponent(
+      "\(take.deletingPathExtension().lastPathComponent) processed.wav")
   }
 
   // MARK: Recording
+
+  /// Applies to the next take; one being recorded keeps the files it started with.
+  func setRecordsProcessed(_ enabled: Bool) {
+    recordsProcessed = enabled
+    defaults.set(enabled, forKey: Self.recordsProcessedKey)
+  }
 
   func toggleRecording() {
     switch recording {
@@ -314,12 +348,16 @@ final class TakeController: ObservableObject {
     }
     do {
       guard isAudioRunning() else { throw AmpError.message("Start audio to record a take.") }
-      try files.createDirectory(at: directory, withIntermediateDirectories: true)
       let url = nextTakeURL()
-      let reply = try request([
+      try files.createDirectory(
+        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      var start: [String: Any] = [
         "op": BridgeOp.record.rawValue, "action": "start", "path": url.path,
-      ])
-      recording = .recording(Take(path: url.path))
+      ]
+      let processed = recordsProcessed ? Self.processedURL(for: url) : nil
+      if let processed { start["processedPath"] = processed.path }
+      let reply = try request(start)
+      recording = .recording(Take(path: url.path, processedPath: processed?.path))
       applyRecording(reply: reply)
     } catch { report(error) }
   }
@@ -339,12 +377,18 @@ final class TakeController: ObservableObject {
     apply(recording: status.recording)
   }
 
+  /// A take path in the folder of the current local day that neither it nor its processed file
+  /// would overwrite.
   private func nextTakeURL() -> URL {
-    let name = Self.takeName(Date())
-    var url = directory.appendingPathComponent("\(name).wav")
+    let date = now()
+    let folder = directory.appendingPathComponent(Self.folderName(date), isDirectory: true)
+    let name = Self.takeName(date)
+    var url = folder.appendingPathComponent("\(name).wav")
     var counter = 2
-    while files.fileExists(atPath: url.path) {
-      url = directory.appendingPathComponent("\(name) \(counter).wav")
+    while files.fileExists(atPath: url.path)
+      || files.fileExists(atPath: Self.processedURL(for: url).path)
+    {
+      url = folder.appendingPathComponent("\(name) \(counter).wav")
       counter += 1
     }
     return url
@@ -398,7 +442,8 @@ final class TakeController: ObservableObject {
   private func updated(_ take: Take, _ status: RecordingStatus?) -> Take {
     guard let status else { return take }
     return Take(
-      path: status.path ?? take.path, frames: status.frames ?? take.frames,
+      path: status.path ?? take.path, processedPath: status.processedPath ?? take.processedPath,
+      frames: status.frames ?? take.frames,
       sampleRate: status.sampleRate ?? take.sampleRate, channels: status.channels ?? take.channels,
       droppedFrames: status.droppedFrames ?? take.droppedFrames)
   }
@@ -483,10 +528,13 @@ final class TakeController: ObservableObject {
         throw AmpError.message("\(source.lastPathComponent) no longer exists.")
       }
       let sidecar = Self.sidecar(source)
+      // A beat belongs to the tempo it was counted at.
+      let beat: Double = sidecar.bpm == nil ? 0 : sidecar.beat ?? 0
       let reply = try request([
         "op": BridgeOp.reamp.rawValue, "action": "start", "input": source.path,
         "output": job.output.path, "configuration": try configuration(),
-        "bpm": sidecar.bpm ?? bpm(), "blockSize": sidecar.blockSize ?? blockSize(),
+        "bpm": sidecar.bpm ?? bpm(), "beat": beat,
+        "blockSize": sidecar.blockSize ?? blockSize(),
       ])
       reamp = .rendering(job, progress: 0)
       applyReamp(reply: reply)
@@ -512,17 +560,19 @@ final class TakeController: ObservableObject {
     apply(reamp: status)
   }
 
-  /// The tempo and block size a take was recorded with, from the JSON sidecar the engine writes
-  /// beside it; nil for files without one or values the engine would not accept.
-  nonisolated static func sidecar(_ source: URL) -> (bpm: Double?, blockSize: Int?) {
+  /// The tempo, starting beat and block size a take was recorded with, from the JSON sidecar the
+  /// engine writes beside it; nil for files without one or values the engine would not accept.
+  nonisolated static func sidecar(_ source: URL) -> (bpm: Double?, beat: Double?, blockSize: Int?) {
     let url = source.deletingPathExtension().appendingPathExtension("json")
     guard let data = try? Data(contentsOf: url),
       let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    else { return (nil, nil) }
+    else { return (nil, nil, nil) }
     let bpm = (object["bpm"] as? NSNumber)?.doubleValue
+    let beat = (object["beat"] as? NSNumber)?.doubleValue
     let blockSize = (object["blockSize"] as? NSNumber)?.doubleValue
     return (
       bpm.flatMap { $0.isFinite && TempoSettings(bpm: $0).isValid ? $0 : nil },
+      beat.flatMap { $0.isFinite ? $0 : nil },
       blockSize.flatMap { (1...4096).contains($0) && $0.rounded() == $0 ? Int($0) : nil }
     )
   }
@@ -530,7 +580,8 @@ final class TakeController: ObservableObject {
   private func deliver(_ job: ReampJob, peak: Double) {
     reamp = .saving(job, peak: peak)
     let name = "\(job.source.deletingPathExtension().lastPathComponent) reamp.wav"
-    guard let destination = prompts.saveOutput(name) else {
+    guard let destination = prompts.saveOutput(name, job.source.deletingLastPathComponent())
+    else {
       discard(job)
       reamp = .finished(peak: peak, destination: nil)
       return

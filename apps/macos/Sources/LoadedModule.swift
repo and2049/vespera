@@ -69,6 +69,8 @@ final class LoadedModule: Identifiable {
   /// The host-drawn cabinet panel the manifest declares; when set, neither `layout` nor `uiAPI`
   /// is used.
   let cabinetPanel: LoadedCabinetPanel?
+  /// The controls the host draws beside the module's `layout` artwork.
+  let controlPanel: ControlPanelLayout?
   private var parameterAPI: UnsafePointer<vs_module_parameter_api>?
   private var stateAPI: UnsafePointer<vs_module_state_api>?
 
@@ -189,14 +191,38 @@ final class LoadedModule: Identifiable {
           "\(url.lastPathComponent): the routingSelector parameter cannot be the bypass parameter")
       }
     }
-    guard let symbol = dlsym(library, VS_MODULE_PARAMETER_ENTRY_NAME),
-      let ext = unsafeBitCast(symbol, to: vs_module_parameter_entry_fn.self)(
-        UInt32(VS_MODULE_PARAMETER_ABI_VERSION)),
-      ext.pointee.struct_size >= MemoryLayout<vs_module_parameter_api>.size,
-      ext.pointee.get_value != nil, ext.pointee.set_value != nil
-    else {
+    guard exportsParameterValues(library) else {
       throw AmpError.message(
         "\(url.lastPathComponent): a routed module must export the parameter value extension")
+    }
+  }
+
+  private static func exportsParameterValues(_ library: UnsafeMutableRawPointer) -> Bool {
+    guard let symbol = dlsym(library, VS_MODULE_PARAMETER_ENTRY_NAME),
+      let ext = unsafeBitCast(symbol, to: vs_module_parameter_entry_fn.self)(
+        UInt32(VS_MODULE_PARAMETER_ABI_VERSION))
+    else { return false }
+    return ext.pointee.struct_size >= MemoryLayout<vs_module_parameter_api>.size
+      && ext.pointee.get_value != nil && ext.pointee.set_value != nil
+  }
+
+  /// Checks a control panel declaration against the module's parameters; the panel reads and
+  /// writes them, so the module must export the parameter value extension.
+  private static func validate(
+    _ panel: ControlPanelLayout, api: UnsafePointer<vs_module_api>,
+    displays: [VesperaParameterDisplay], library: UnsafeMutableRawPointer, package: URL
+  ) throws {
+    do {
+      guard exportsParameterValues(library) else {
+        throw AmpError.message("controlPanel requires the parameter value extension")
+      }
+      try panel.validate(
+        parameters: Array(
+          UnsafeBufferPointer(
+            start: api.pointee.parameters, count: Int(api.pointee.parameter_count))),
+        displays: displays)
+    } catch {
+      throw AmpError.message("\(package.lastPathComponent): \(error.localizedDescription)")
     }
   }
 
@@ -208,12 +234,7 @@ final class LoadedModule: Identifiable {
     package: URL
   ) throws {
     do {
-      guard let symbol = dlsym(library, VS_MODULE_PARAMETER_ENTRY_NAME),
-        let ext = unsafeBitCast(symbol, to: vs_module_parameter_entry_fn.self)(
-          UInt32(VS_MODULE_PARAMETER_ABI_VERSION)),
-        ext.pointee.struct_size >= MemoryLayout<vs_module_parameter_api>.size,
-        ext.pointee.get_value != nil, ext.pointee.set_value != nil
-      else {
+      guard exportsParameterValues(library) else {
         throw AmpError.message("cabinetPanel requires the parameter value extension")
       }
       try panel.validate(
@@ -330,6 +351,10 @@ final class LoadedModule: Identifiable {
     do { cabinetPanel = try manifest.cabinetPanelLayout(relativeTo: directory)?.loaded() } catch {
       throw AmpError.message("\(directory.lastPathComponent): \(error.localizedDescription)")
     }
+    let controlPanel: ControlPanelLayout?
+    do { controlPanel = try manifest.controlPanelLayout() } catch {
+      throw AmpError.message("\(directory.lastPathComponent): \(error.localizedDescription)")
+    }
     let routing = try manifest.specialFXRoutes()
     let routeDescription = try manifest.routeDescription()
     if manifest.eq != nil && category != "amp" {
@@ -361,6 +386,10 @@ final class LoadedModule: Identifiable {
         try Self.validate(
           cabinetPanel.layout, api: api, displays: displays, bypass: bypassParameter,
           library: library, package: directory)
+      }
+      if let controlPanel {
+        try Self.validate(
+          controlPanel, api: api, displays: displays, library: library, package: directory)
       }
       let fileSlots = try Self.fileSlots(library: library, url)
       if let layout {
@@ -410,6 +439,7 @@ final class LoadedModule: Identifiable {
       self.windowBackground = windowBackground
       self.appearance = appearance
       self.cabinetPanel = cabinetPanel
+      self.controlPanel = controlPanel
       self.routes = routing.routes
       self.routeSelector = routing.selector
       self.routeDescription = routeDescription

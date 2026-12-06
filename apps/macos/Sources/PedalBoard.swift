@@ -86,22 +86,14 @@ struct PedalModuleBoard: View {
     return HStack(alignment: .top, spacing: frames.spacing) {
       ForEach(spans.indices, id: \.self) { index in
         VStack(spacing: PedalBoardLayout.headerSpacing) {
-          HStack(spacing: 6) {
-            SettingsDropdown(
-              title: "\(catalog.position.title) editor \(units[index] + 1)",
-              options: catalog.editorOptions,
-              selection: Binding(
-                get: { spans[index].id ?? "" },
-                set: { catalog.chooseEditor($0, in: units[index]) }),
-              expanded: $expanded, placeholder: "Choose an editor", surface: .raised
-            )
-            if let draft = instances[index], draft.isDraft {
-              SettingsIconButton(
-                systemName: "power",
-                label: "Switch on \(draft.title) and add it to the signal chain"
-              ) { catalog.setBypassed(draft.id, false) }
-            }
-          }
+          SettingsDropdown(
+            title: "\(catalog.position.title) editor \(units[index] + 1)",
+            options: catalog.editorOptions,
+            selection: Binding(
+              get: { spans[index].id ?? "" },
+              set: { catalog.chooseEditor($0, in: units[index]) }),
+            expanded: $expanded, placeholder: "Choose an editor", surface: .raised
+          )
           .frame(maxWidth: PedalBoardLayout.maximumHeaderWidth)
           .frame(height: PedalBoardLayout.headerHeight)
           if let instance = instances[index] {
@@ -151,8 +143,37 @@ struct SignalChainSummary: View {
 
   var body: some View {
     let visible = Set(catalog.editors.visible)
-    let hidden = catalog.hiddenInstances.filter { !$0.bypassed }.count
-    let bypassed = catalog.chain.filter(\.bypassed).count
+    SignalChainBar(
+      title: catalog.position.title,
+      entries: catalog.chain.map {
+        .init(
+          id: $0.id, title: $0.title, family: $0.module.pluginFamily, bypassed: $0.bypassed,
+          visible: visible.contains($0.id))
+      },
+      off: catalog.drafts.count, showsChain: $showsChain, show: { catalog.showEditor($0) })
+  }
+}
+
+/// The button that opens a section's signal chain panel, followed by the chain as chips.
+struct SignalChainBar: View {
+  struct Entry: Identifiable {
+    let id: String
+    let title: String
+    let family: String?
+    let bypassed: Bool
+    /// Whether the entry's editor is on screen.
+    let visible: Bool
+  }
+
+  /// The section's name, such as "Pre FX".
+  let title: String
+  let entries: [Entry]
+  /// How many effects are on the page but switched off, outside the chain.
+  let off: Int
+  @Binding var showsChain: Bool
+  let show: (String) -> Void
+
+  var body: some View {
     HStack(spacing: 10) {
       Button {
         showsChain = true
@@ -161,67 +182,69 @@ struct SignalChainSummary: View {
       }
       .buttonStyle(SettingsButtonStyle())
       .environment(\.uiSize, .compact)
-      .help("Show, add, remove, reorder and bypass \(catalog.position.title) effects")
+      .help("Show the \(title) effects in the signal chain and switch them on or off")
       ViewThatFits(in: .horizontal) {
         HStack(spacing: 6) {
-          ForEach(Array(catalog.chain.enumerated()), id: \.element.id) { index, instance in
+          ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
             if index > 0 {
               Image(systemName: "chevron.right").font(Theme.chainChevronFont())
                 .foregroundStyle(Theme.muted).accessibilityHidden(true)
             }
-            chip(instance, visible: visible.contains(instance.id))
+            chip(entry)
           }
-          if catalog.chain.isEmpty { Text("Empty chain").statusMessage() }
+          if entries.isEmpty { Text("Empty chain").statusMessage() }
         }
-        Text("\(catalog.chain.count) \(catalog.chain.count == 1 ? "effect" : "effects")")
+        Text("\(entries.count) \(entries.count == 1 ? "effect" : "effects")")
           .statusMessage()
       }
     }
     .frame(maxWidth: PedalBoardLayout.maximumWidth, alignment: .leading)
     .frame(height: UISize.compact.metrics.control_height)
     .accessibilityElement(children: .contain)
-    .accessibilityLabel("\(catalog.position.title) signal chain")
-    .accessibilityValue(summary(count: catalog.chain.count, hidden: hidden, bypassed: bypassed))
+    .accessibilityLabel("\(title) signal chain")
+    .accessibilityValue(summary)
   }
 
-  private func summary(count: Int, hidden: Int, bypassed: Int) -> String {
-    var parts = ["\(count) \(count == 1 ? "effect" : "effects")"]
+  private var summary: String {
+    let hidden = entries.filter { !$0.visible && !$0.bypassed }.count
+    let bypassed = entries.filter(\.bypassed).count
+    var parts = ["\(entries.count) \(entries.count == 1 ? "effect" : "effects")"]
     if hidden > 0 { parts.append("\(hidden) active without editor") }
     if bypassed > 0 { parts.append("\(bypassed) bypassed") }
-    if !catalog.drafts.isEmpty { parts.append("\(catalog.drafts.count) off") }
+    if off > 0 { parts.append("\(off) off") }
     return parts.joined(separator: " · ")
   }
 
-  private func chip(_ instance: PedalInstance, visible: Bool) -> some View {
+  private func chip(_ entry: Entry) -> some View {
     Button {
-      catalog.showEditor(instance.id)
+      show(entry.id)
     } label: {
       HStack(spacing: 4) {
-        Circle().fill(instance.bypassed ? Theme.offBorder : Theme.fill)
+        Circle().fill(entry.bypassed ? Theme.offBorder : Theme.fill)
           .frame(width: 5, height: 5)
-        Text(instance.title).lineLimit(1)
+        Text(entry.title).lineLimit(1)
       }
       .font(Theme.font(UISize.compact.metrics.label_font_size))
-      .foregroundStyle(visible ? Theme.primary : Theme.secondary)
+      .foregroundStyle(entry.visible ? Theme.primary : Theme.secondary)
       .padding(.horizontal, 7)
       .frame(height: 20)
       .background(
         RoundedRectangle(cornerRadius: UISize.compact.metrics.corner_radius).strokeBorder(
-          visible ? Theme.border : Theme.borderSubtle,
-          style: StrokeStyle(lineWidth: Theme.borderWidth, dash: visible ? [] : [3, 3]))
+          entry.visible ? Theme.border : Theme.borderSubtle,
+          style: StrokeStyle(lineWidth: Theme.borderWidth, dash: entry.visible ? [] : [3, 3]))
       )
-      .opacity(instance.bypassed ? 0.6 : 1)
+      .opacity(entry.bypassed ? 0.6 : 1)
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .help(
-      "\(instance.module.pluginFamily.map { "\($0) — " } ?? "")\(instance.title): "
-        + "\(instance.bypassed ? "bypassed" : "active"), "
-        + "\(visible ? "editor shown" : "editor hidden; click to show")"
+      "\(entry.family.map { "\($0) — " } ?? "")\(entry.title): "
+        + "\(entry.bypassed ? "bypassed" : "active"), "
+        + "\(entry.visible ? "editor shown" : "editor hidden; click to show")"
     )
-    .accessibilityLabel(instance.title)
+    .accessibilityLabel(entry.title)
     .accessibilityValue(
-      "\(instance.bypassed ? "Bypassed" : "Active"), \(visible ? "editor shown" : "editor hidden")"
+      "\(entry.bypassed ? "Bypassed" : "Active"), \(entry.visible ? "editor shown" : "editor hidden")"
     )
     .accessibilityHint("Shows its editor")
   }

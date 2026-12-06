@@ -260,7 +260,7 @@ vespera_bridge_test(app_audio_native_branch app_audio_native_branch_test.cpp FIX
 set_tests_properties(app_audio_native_branch PROPERTIES TIMEOUT 30)
 
 vespera_bridge_test(take_reamp_parity take_reamp_parity_test.cpp FIXTURES vespera_fixture_gain
-  vespera_fixture_delay)
+  vespera_fixture_delay vespera_fixture_tempo)
 set_tests_properties(take_reamp_parity PROPERTIES TIMEOUT 300)
 
 # Executables that compile the audio session directly also need its take recorder.

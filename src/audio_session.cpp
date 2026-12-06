@@ -602,7 +602,8 @@ bool meter_inputs(AudioSession::CallbackState &state, const ae_audio_block &bloc
   return input_finite;
 }
 
-// Runs the graph output through the core IO output stage, adds the metronome clicks and
+// Runs the graph output through the core IO output stage, passes it to the take, adds the
+// metronome clicks and
 // replaces `output` with the conditioned channels; false leaves the failure to the caller.
 bool condition_output(AudioSession::CallbackState &state,
                       std::array<const float *, max_output_channels> &output, uint32_t frames,
@@ -614,6 +615,12 @@ bool condition_output(AudioSession::CallbackState &state,
   if (!state.core_io.process_output(output.data(), state.graph_channels, final_dest.data(),
                                     max_output_channels, frames)) {
     return false;
+  }
+  // The take's processed file holds what the device would play apart from the metronome, and
+  // never a block the stream is about to fail.
+  if (state.take.wants_output() &&
+      vespera::detail::finite_samples(final_dest.data(), max_output_channels, frames)) {
+    state.take.capture_output(final_dest.data());
   }
   for (uint32_t channel = 0; channel < max_output_channels; ++channel) {
     for (uint32_t f = 0; f < frames; ++f) {
@@ -1573,8 +1580,10 @@ MeterReading AudioSession::read_meters() noexcept {
 
 void AudioSession::start_take(const TakeOptions &options) {
   require_state(SessionState::running, "start_take");
-  callback_->take.start(options, TakeFormat{info_.sample_rate, info_.input_channels,
-                                            info_.frames_per_block, info_.max_frames_per_block});
+  TakeOptions take = options;
+  take.processed_latency_frames = info_.graph_latency_frames + info_.core_io_latency_frames;
+  callback_->take.start(take, TakeFormat{info_.sample_rate, info_.input_channels,
+                                         info_.frames_per_block, info_.max_frames_per_block});
 }
 
 void AudioSession::stop_take() noexcept {

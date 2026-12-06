@@ -131,6 +131,66 @@ private final class SpecialFXFixture {
   #expect(rig.specialFX.selected == "org.example.special-a")
 }
 
+@MainActor
+@Test func aSpecialFXModulesOwnPowerDecidesChainMembership() throws {
+  let fixture = try SpecialFXFixture(["org.example.special-a", "org.example.special-b"])
+  let empty = fixture.root.appendingPathComponent("empty")
+  let audio = AudioController(
+    amps: AmpCatalog(directory: empty), preFX: PedalCatalog(directory: empty),
+    postFX: PedalCatalog(position: .post, directory: empty),
+    cabinets: CabinetCatalog(directory: empty),
+    specialFX: SpecialFXCatalog(directory: fixture.root),
+    defaults: MemoryDefaults())
+  defer { audio.stop() }
+  let catalog = audio.specialFX
+  let a = catalog.modules[0]
+  let b = catalog.modules[1]
+  let power = try #require(a.bypassParameter)
+  func section() throws -> [String] {
+    try catalog.audioDescriptions().compactMap { $0["module"] as? String }
+  }
+
+  // Outside the chain every module shows its power off.
+  #expect(catalog.active.isEmpty)
+  #expect(catalog.isBypassed(a) && catalog.isBypassed(b))
+
+  // Another control of a module outside the chain changes nothing but that control.
+  try a.setValue(2, 0.25)
+  #expect(catalog.active.isEmpty && catalog.isBypassed(a))
+
+  // Its own power switch adds it to the chain, switched on.
+  try a.setValue(power, 1)
+  #expect(catalog.active == [a.id] && !catalog.isBypassed(a))
+  #expect(try section() == [a.id])
+
+  // Switching it off afterwards bypasses it in place.
+  try a.setValue(power, 0)
+  #expect(catalog.active == [a.id] && catalog.isBypassed(a))
+  catalog.setBypassed(a.id, false)
+  #expect(!catalog.isBypassed(a))
+  // A module outside the chain has nothing to bypass.
+  catalog.setBypassed(b.id, false)
+  #expect(catalog.isBypassed(b) && catalog.active == [a.id])
+
+  // Adding from the chain panel switches the module on; removing switches it off.
+  catalog.setActive(b.id, true)
+  #expect(catalog.active == [a.id, b.id] && !catalog.isBypassed(b))
+  catalog.setActive(a.id, false)
+  #expect(catalog.active == [b.id] && catalog.isBypassed(a))
+  #expect(try section() == [b.id])
+
+  // A rejected addition leaves the power switch off.
+  catalog.onChange = { _ in throw AmpError.message("Rejected") }
+  #expect(throws: (any Error).self) { try a.setValue(power, 1) }
+  #expect(catalog.active == [b.id] && catalog.isBypassed(a) && catalog.error == "Rejected")
+  catalog.setActive(a.id, true)
+  #expect(catalog.active == [b.id] && catalog.isBypassed(a))
+
+  // A restored rig shows modules outside its chain switched off, whatever they were saved as.
+  catalog.restore(shown: 0, active: [a.id])
+  #expect(catalog.active == [a.id] && catalog.isBypassed(b))
+}
+
 /// A Special FX fixture whose manifest is schema 2 with `fields` added. With described metadata
 /// its parameters are Enabled (1, bypass), Gain (2, 0 to 1), Mode (3, three choices 0 to 2) and
 /// Voices (4, 1 to 8).
@@ -269,4 +329,87 @@ private func load(_ package: TestModulePackage) throws -> LoadedModule {
   selected.onParameterChange = { _, _ in throw AmpError.message("Rejected") }
   #expect(throws: AmpError.self) { try selected.setValue(3, 2) }
   #expect(selected.route.placement == .afterEQ)
+}
+
+@MainActor
+@Test func aControlPanelDeclaresHostDrawnSwitchesAndKnobs() throws {
+  typealias Control = ModuleManifest.ControlPanel.Control
+  let package = try TestModulePackage(
+    category: "special-fx", id: "org.example.special-panel", metadata: .described)
+  try Data(
+    #"{"version": 2, "crop": [0, 0, 10, 10], "background": "pixel.png", "widgets": []}"#.utf8
+  ).write(to: package.directory.appendingPathComponent("layout.json"))
+  let pixel =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+  try #require(Data(base64Encoded: pixel)).write(
+    to: package.directory.appendingPathComponent("pixel.png"))
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? FileManager.default.removeItem(at: root) }
+  try package.link(into: root)
+  var manifest = package.manifest
+  manifest.ui = .init(layout: "layout.json")
+
+  /// Discovers the package declaring `rows`, returning the loaded module or the load failure.
+  func load(_ rows: [[Control]], version: Int = 1) throws -> (LoadedModule?, String?) {
+    manifest.controlPanel = .init(version: version, rows: rows)
+    try JSONEncoder().encode(manifest).write(
+      to: package.directory.appendingPathComponent("module.json"))
+    let catalog = SpecialFXCatalog(directory: root)
+    return (catalog.modules.first, catalog.error)
+  }
+
+  let (module, error) = try load([
+    [.init(parameter: 1, title: " POWER ")], [.init(parameter: 2, title: "GAIN")],
+  ])
+  #expect(error == nil)
+  let panel = try #require(module?.controlPanel)
+  #expect(panel.rows.map { $0.map(\.id) } == [[1], [2]])
+  #expect(panel.rows[0][0].title == "POWER")
+  let displays = try #require(module).parameters.map(\.display)
+  #expect(ControlPanelLayout.isSwitch(displays[0]) && !ControlPanelLayout.isSwitch(displays[1]))
+
+  // The panel's model reads and writes the module's control instance.
+  let model = ParameterPanelModel(module: try #require(module), ids: [1, 2])
+  model.set(1, 1)
+  #expect(model.isOn(1))
+  #expect(try module?.value(1) == 1)
+  try module?.setValue(1, 0)
+  model.refresh()
+  #expect(!model.isOn(1))
+
+  let rejected: [([[Control]], Int, String)] = [
+    ([[.init(parameter: 1, title: "A")]], 2, "controlPanel.version must be 1"),
+    ([], 1, "controlPanel.rows must not be empty"),
+    ([[]], 1, "controlPanel.rows[0] must hold 1 to 2 controls"),
+    (
+      [(1...3).map { .init(parameter: Double($0), title: "A") }], 1,
+      "controlPanel.rows[0] must hold 1 to 2 controls"
+    ),
+    (
+      [[.init(parameter: 1, title: "A"), .init(parameter: 1, title: "B")]], 1,
+      "controlPanel.rows[0][1].parameter repeats parameter 1"
+    ),
+    ([[.init(parameter: 1.5, title: "A")]], 1, "must be a parameter ID"),
+    ([[.init(parameter: 1, title: "  ")]], 1, "controlPanel.rows[0][0].title must be 1 to 16"),
+    ([[.init(parameter: 9, title: "A")]], 1, "names parameter 9, which the module does not"),
+    // A labelled mode with three values is neither a switch nor a knob.
+    ([[.init(parameter: 3, title: "MODE")]], 1, "parameter 3 must be continuous or take two"),
+  ]
+  for (rows, version, message) in rejected {
+    let (module, error) = try load(rows, version: version)
+    #expect(module == nil)
+    #expect(error?.contains(message) == true, "\(error ?? "no error") lacks \(message)")
+  }
+
+  manifest.controlPanel = .init(version: 1, rows: [[.init(parameter: 1, title: "A")]])
+  manifest.ui = nil
+  #expect(throws: (any Error).self) { try manifest.controlPanelLayout() }
+  #expect(throws: (any Error).self) {
+    try ModuleManifest.validateControlPanelKeys([
+      "controlPanel": ["version": 1, "rows": [[["parameter": 1, "title": "A", "rect": []]]]]
+    ])
+  }
+  try ModuleManifest.validateControlPanelKeys([
+    "controlPanel": ["version": 1, "rows": [[["parameter": 1, "title": "A"]]]]
+  ])
 }

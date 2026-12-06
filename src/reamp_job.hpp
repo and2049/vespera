@@ -35,6 +35,8 @@ public:
     std::filesystem::path output;
     CoreIoSettings core_io;
     double bpm = 120.0;
+    // The beat position of the input's first frame.
+    double beat = 0.0;
     uint32_t block_size = 128;
     // Adds the modules to an editing graph; runs on the worker.
     std::function<void(Graph &)> populate;

@@ -48,6 +48,7 @@ using test_support::read_wav;
 fs::path scratch;
 std::string gain_module;
 std::string delay_module;
+std::string tempo_module;
 
 constexpr uint32_t rate = 48000;
 // Varying device block sizes up to the fake backend's 256-frame maximum; the reamp renders in
@@ -154,13 +155,14 @@ struct Bridge {
 
   // Renders `input` through `configuration` and returns the export.
   Channels reamp(const fs::path &input, const fs::path &destination, const Json &configuration,
-                 const Json &sidecar) {
+                 const Json &sidecar, bool from_beat = true) {
     const auto reply = send({{"op", "reamp"},
                              {"action", "start"},
                              {"input", input.string()},
                              {"output", destination.string()},
                              {"configuration", configuration},
                              {"bpm", sidecar.at("bpm")},
+                             {"beat", from_beat ? sidecar.at("beat").get<double>() : 0.0},
                              {"blockSize", sidecar.at("blockSize")}});
     if (!reply.at("ok").get<bool>()) {
       throw std::runtime_error("reamp refused: " + reply.dump());
@@ -208,6 +210,8 @@ Json configuration(uint32_t inputs, const Json &global) {
 
 struct Take {
   fs::path path;
+  // Empty unless the take also recorded the processed output.
+  Channels processed;
   Json sidecar;
   uint64_t start = 0;
   uint64_t frames = 0;
@@ -217,16 +221,25 @@ struct Take {
 // Starts a session, optionally plays `before` frames, records `frames` frames, stops, then plays
 // enough silence to cover the latency and tail of the export.
 Take record(Bridge &bridge, const Json &config, const std::string &name, uint64_t before,
-            uint64_t frames) {
-  check(bridge.send({{"op", "start"}, {"configuration", config}}).at("ok"));
+            uint64_t frames, bool processed = false) {
+  const auto session = bridge.send({{"op", "start"}, {"configuration", config}});
+  if (!session.at("ok").get<bool>()) {
+    throw std::runtime_error(name + ": start refused: " + session.dump());
+  }
   const auto status = bridge.status();
   check(status.at("state") == "running" && status.at("blocks") == 0);
   bridge.play(before);
   Take take;
   take.path = scratch / (name + ".wav");
   take.latency = status.at("latencyFrames").get<uint64_t>();
-  check(
-      bridge.send({{"op", "record"}, {"action", "start"}, {"path", take.path.string()}}).at("ok"));
+  Json start{{"op", "record"}, {"action", "start"}, {"path", take.path.string()}};
+  const fs::path processed_path = scratch / (name + " processed.wav");
+  if (processed) {
+    start["processedPath"] = processed_path.string();
+  }
+  const auto started = bridge.send(start);
+  check(started.at("ok"));
+  check(started.at("value").at("recording").contains("processedPath") == processed);
   take.start = bridge.produced;
   bridge.play(frames);
   take.frames = bridge.produced - take.start;
@@ -242,6 +255,17 @@ Take record(Bridge &bridge, const Json &config, const std::string &name, uint64_
   check(take.sidecar.at("bpm") == 97.0);
   // The sidecar carries the configuration the bridge was running, ready to feed back to reamp.
   check(take.sidecar.at("configuration") == config);
+  check(take.sidecar.contains("processed") == processed);
+  if (processed) {
+    const auto &entry = take.sidecar.at("processed");
+    check(entry.at("file") == processed_path.filename().string());
+    check(entry.at("channels") == 2 && entry.at("frames") == take.frames);
+    check(entry.at("droppedFrames") == 0 && entry.at("latencyFrames") == take.latency);
+    vespera::WavFormat processed_format;
+    take.processed = read_wav(processed_path, processed_format);
+    check(processed_format.channels == 2 && processed_format.sample_rate == rate);
+    check(processed_format.frames == take.frames);
+  }
   vespera::WavFormat format;
   const auto recorded = read_wav(take.path, format);
   for (uint64_t f = 0; f < take.frames; ++f) {
@@ -325,6 +349,147 @@ void parity_after_settling_mid_session(uint32_t inputs) {
   check(bridge.send({{"op", "stop"}}).at("ok"));
 }
 
+// The processed file of a take holds the live output of the take's own blocks, without the
+// metronome: with the metronome silent it is the device output frame for frame, and with it
+// clicking it still equals the reamp of the raw file, which has no metronome either, while the
+// device output does not.
+void processed_file_matches_live_and_reamp(uint32_t inputs, bool metronome, uint64_t before) {
+  fake_ae::reset();
+  Bridge bridge;
+  bridge.inputs = inputs;
+  auto config = configuration(inputs, globals());
+  config["tempo"]["enabled"] = metronome;
+  const std::string name = std::string("processed-") + std::to_string(inputs) +
+                           (metronome ? "-click" : "") + (before != 0 ? "-mid" : "");
+  const auto take = record(bridge, config, name, before, 3 * rate, true);
+  const auto live = first_mismatch(bridge.output, take.start, take.processed);
+  if (metronome) {
+    check(live.has_value());
+  } else {
+    report(name.c_str(), live);
+    check(!live);
+  }
+  if (before == 0) {
+    const auto reamp =
+        bridge.reamp(take.path, scratch / (name + "-reamp.wav"), config, take.sidecar);
+    Channels aligned{{}, {}};
+    for (uint32_t c = 0; c < 2; ++c) {
+      aligned[c].assign(reamp[c].begin(),
+                        reamp[c].begin() + static_cast<std::ptrdiff_t>(take.frames - take.latency));
+    }
+    const auto mismatch = first_mismatch(take.processed, take.latency, aligned);
+    report(name.c_str(), mismatch);
+    check(!mismatch);
+  }
+  check(bridge.send({{"op", "stop"}}).at("ok"));
+}
+
+// A captured block whose output never arrives, as when the live path fails it, is silence in
+// the processed file, wherever it falls, and the two files stay the same length.
+void processed_file_keeps_failed_blocks_silent() {
+  const fs::path path = scratch / "failed-blocks.wav";
+  const fs::path processed_path = scratch / "failed-blocks processed.wav";
+  vespera::TakeRecorder recorder;
+  vespera::TakeOptions options;
+  options.path = path;
+  options.processed_path = processed_path;
+  options.processed_latency_frames = 7;
+  recorder.start(options, {rate, 1, 128, 256});
+  check(!recorder.wants_output());
+  std::vector<float> input(64, 0.25f);
+  std::array<std::vector<float>, 2> output{std::vector<float>(64, 0.5f),
+                                           std::vector<float>(64, -0.5f)};
+  const float *in[] = {input.data()};
+  const float *out[] = {output[0].data(), output[1].data()};
+  // Blocks 1 and 4 of 0...4 fail; the take ends on a failed block.
+  for (int block = 0; block < 5; ++block) {
+    recorder.capture(in, 64, 0, 120, false);
+    check(recorder.wants_output());
+    if (block != 1 && block != 4) {
+      recorder.capture_output(out);
+      check(!recorder.wants_output());
+    }
+  }
+  recorder.finish();
+  check(recorder.status().state == vespera::TakeState::idle);
+  check(recorder.status().processed_path == processed_path);
+  vespera::WavFormat format;
+  const auto raw = read_wav(path, format);
+  check(format.frames == 320);
+  const auto processed = read_wav(processed_path, format);
+  check(format.frames == 320 && format.channels == 2);
+  for (uint64_t f = 0; f < 320; ++f) {
+    const bool failed = f / 64 == 1 || f / 64 == 4;
+    check(raw[0][f] == 0.25f);
+    check(processed[0][f] == (failed ? 0.0f : 0.5f));
+    check(processed[1][f] == (failed ? 0.0f : -0.5f));
+  }
+  const auto sidecar = read_json(path);
+  check(sidecar.at("processed").at("frames") == 320);
+  check(sidecar.at("processed").at("latencyFrames") == 7);
+
+  // A processed path that collides with the take or its sidecar is refused, leaving no files.
+  for (const auto &collision : {scratch / "collide.wav", scratch / "collide.json"}) {
+    options.path = scratch / "collide.wav";
+    options.processed_path = collision;
+    bool refused = false;
+    try {
+      recorder.start(options, {rate, 1, 128, 256});
+    } catch (const std::invalid_argument &) {
+      refused = true;
+    }
+    check(refused && !fs::exists(scratch / "collide.wav") && !fs::exists(scratch / "collide.json"));
+  }
+
+  // The frame limit ends both files at the same frame.
+  options.path = scratch / "limited.wav";
+  options.processed_path = scratch / "limited processed.wav";
+  options.frame_limit = 100;
+  recorder.start(options, {rate, 1, 128, 256});
+  for (int block = 0; block < 4; ++block) {
+    recorder.capture(in, 64, 0, 120, false);
+    if (recorder.wants_output()) {
+      recorder.capture_output(out);
+    }
+  }
+  recorder.finish();
+  check(recorder.status().end == vespera::TakeEnd::full);
+  static_cast<void>(read_wav(options.path, format));
+  check(format.frames == 100);
+  static_cast<void>(read_wav(options.processed_path, format));
+  check(format.frames == 100);
+}
+
+// A reamp starts its tempo context at the beat the take started on, so a rig that follows the
+// beat renders as it played; started from beat zero the same take renders differently. The beat
+// is recomputed from another origin, hence the tolerance of a few float steps.
+void reamp_starts_at_the_take_beat() {
+  fake_ae::reset();
+  Bridge bridge;
+  auto config = configuration(1, globals());
+  config["preFX"].push_back(
+      {{"slot", "pre-fx.1"}, {"binary", tempo_module}, {"parameters", Json::array()}});
+  const auto take = record(bridge, config, "beat", 8200, rate);
+  check(take.sidecar.at("beat").get<double>() > 0.2);
+  constexpr uint64_t settle = 360 + 32;
+  const auto difference = [&](const Channels &reamp) {
+    float largest = 0.0f;
+    for (uint64_t i = settle; i < take.frames; ++i) {
+      for (uint32_t c = 0; c < 2; ++c) {
+        largest = std::max(
+            largest, std::fabs(bridge.output[c][take.start + take.latency + i] - reamp[c][i]));
+      }
+    }
+    return largest;
+  };
+  const auto aligned = bridge.reamp(take.path, scratch / "beat-reamp.wav", config, take.sidecar);
+  const auto from_zero =
+      bridge.reamp(take.path, scratch / "beat-zero.wav", config, take.sidecar, false);
+  check(difference(aligned) < 1e-6f);
+  check(difference(from_zero) > 1e-3f);
+  check(bridge.send({{"op", "stop"}}).at("ok"));
+}
+
 // A take with dropped frames holds silence where they were dropped; its sidecar configuration
 // renders as is, and the silence comes out as silence.
 void dropped_take_renders() {
@@ -376,11 +541,12 @@ void dropped_take_renders() {
 }
 
 int main(int argc, char **argv) {
-  if (argc != 3) {
+  if (argc != 4) {
     return 2;
   }
   gain_module = argv[1];
   delay_module = argv[2];
+  tempo_module = argv[3];
   scratch = fs::temp_directory_path() /
             ("vespera-take-reamp-" + std::to_string(static_cast<long>(getpid())));
   fs::remove_all(scratch);
@@ -393,6 +559,11 @@ int main(int argc, char **argv) {
     parity_from_first_block(2, -5.0f);
     parity_after_settling_mid_session(1);
     parity_after_settling_mid_session(2);
+    processed_file_matches_live_and_reamp(1, false, 0);
+    processed_file_matches_live_and_reamp(2, true, 0);
+    processed_file_matches_live_and_reamp(2, false, 8200);
+    processed_file_keeps_failed_blocks_silent();
+    reamp_starts_at_the_take_beat();
     dropped_take_renders();
   } catch (const std::exception &error) {
     std::fprintf(stderr, "%s\n", error.what());

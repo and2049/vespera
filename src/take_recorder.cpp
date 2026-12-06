@@ -143,6 +143,11 @@ void TakeRecorder::start(const TakeOptions &options, const TakeFormat &format) {
   if (sidecar_path(options.path) == options.path) {
     throw std::invalid_argument("A take cannot share its path with its sidecar");
   }
+  const bool processed = !options.processed_path.empty();
+  if (processed && (options.processed_path == options.path ||
+                    options.processed_path == sidecar_path(options.path))) {
+    throw std::invalid_argument("A take's processed file needs a path of its own");
+  }
   if (!options.configuration.empty() && !nlohmann::json::accept(options.configuration)) {
     throw std::invalid_argument("Take configuration is not valid JSON");
   }
@@ -154,31 +159,58 @@ void TakeRecorder::start(const TakeOptions &options, const TakeFormat &format) {
   if (error) {
     throw std::runtime_error("Recording folder " + folder.string() + " cannot be created");
   }
-  auto file = std::make_unique<WavWriter>(options.path, format.sample_rate, format.channels);
-  uint64_t limit = file->remaining_frames();
-  if (options.frame_limit != 0) {
-    limit = std::min(limit, options.frame_limit);
+  if (processed) {
+    const auto processed_folder = options.processed_path.parent_path();
+    if (!processed_folder.empty()) {
+      std::filesystem::create_directories(processed_folder, error);
+    }
+    if (error) {
+      throw std::runtime_error("Recording folder " + processed_folder.string() +
+                               " cannot be created");
+    }
   }
+  auto file = std::make_unique<WavWriter>(options.path, format.sample_rate, format.channels);
+  std::unique_ptr<WavWriter> processed_file;
+  uint64_t limit = file->remaining_frames();
   try {
-    ring_.allocate(format.channels,
-                   std::max<uint64_t>(uint64_t{take_buffer_seconds} * format.sample_rate,
-                                      uint64_t{4} * format.max_block_frames));
+    if (processed) {
+      processed_file = std::make_unique<WavWriter>(options.processed_path, format.sample_rate,
+                                                   take_processed_channels);
+      limit = std::min(limit, processed_file->remaining_frames());
+    }
+    const uint64_t capacity = std::max<uint64_t>(uint64_t{take_buffer_seconds} * format.sample_rate,
+                                                 uint64_t{4} * format.max_block_frames);
+    ring_.allocate(format.channels, capacity);
+    if (processed) {
+      processed_ring_.allocate(take_processed_channels, capacity);
+    }
   } catch (...) {
     file.reset();
     std::filesystem::remove(options.path, error);
+    if (processed_file) {
+      processed_file.reset();
+      std::filesystem::remove(options.processed_path, error);
+    }
     throw;
   }
+  if (options.frame_limit != 0) {
+    limit = std::min(limit, options.frame_limit);
+  }
   started_ = false;
+  processed_ = processed;
+  awaited_output_ = 0;
   captured_.store(0, std::memory_order_relaxed);
   discontinuities_.store(0, std::memory_order_relaxed);
   first_beat_.store(options.beat, std::memory_order_relaxed);
   first_bpm_.store(options.bpm, std::memory_order_relaxed);
   file_ = std::move(file);
+  processed_file_ = std::move(processed_file);
   {
     std::lock_guard lock(mutex_);
     last_ = {};
     last_.has_take = true;
     last_.path = options.path;
+    last_.processed_path = options.processed_path;
     last_.sample_rate = format.sample_rate;
     last_.channels = format.channels;
     frame_limit_ = limit;
@@ -192,6 +224,10 @@ void TakeRecorder::start(const TakeOptions &options, const TakeFormat &format) {
     capture_.compare_exchange_strong(armed, CaptureStage::stopping, std::memory_order_acq_rel);
     file_.reset();
     std::filesystem::remove(options.path, error);
+    if (processed_file_) {
+      processed_file_.reset();
+      std::filesystem::remove(options.processed_path, error);
+    }
     std::lock_guard lock(mutex_);
     last_.has_take = false;
     state_ = TakeState::idle;
@@ -237,6 +273,9 @@ TakeStatus TakeRecorder::status() const {
   if (state_ == TakeState::recording || state_ == TakeState::finalizing) {
     status.frames = std::min(captured_.load(std::memory_order_relaxed), frame_limit_);
     status.dropped_frames = ring_.dropped_frames();
+    if (!last_.processed_path.empty()) {
+      status.dropped_frames = std::max(status.dropped_frames, processed_ring_.dropped_frames());
+    }
     status.discontinuities = discontinuities_.load(std::memory_order_relaxed);
   }
   return status;
@@ -244,6 +283,11 @@ TakeStatus TakeRecorder::status() const {
 
 void TakeRecorder::capture_armed(CaptureStage stage, const float *const *inputs, uint32_t frames,
                                  double beat, double bpm, bool discontinuity) noexcept {
+  // The previous block's output never arrived: the live path failed that block.
+  if (awaited_output_ != 0) {
+    processed_ring_.skip(awaited_output_);
+    awaited_output_ = 0;
+  }
   if (stage == CaptureStage::stopping) {
     capture_.store(CaptureStage::disarmed, std::memory_order_release);
     return;
@@ -257,16 +301,26 @@ void TakeRecorder::capture_armed(CaptureStage stage, const float *const *inputs,
                            std::memory_order_relaxed);
   }
   static_cast<void>(ring_.push(inputs, frames));
+  if (processed_) {
+    awaited_output_ = frames;
+  }
   captured_.store(captured_.load(std::memory_order_relaxed) + frames, std::memory_order_relaxed);
 }
 
 void TakeRecorder::run(TakeOptions options, TakeFormat format, uint64_t limit) noexcept {
-  WavWriter &file = *file_;
+  struct Track {
+    FrameRing &ring;
+    WavWriter &file;
+  };
+  std::vector<Track> tracks{{ring_, *file_}};
+  if (processed_file_) {
+    tracks.push_back({processed_ring_, *processed_file_});
+  }
   TakeEnd end = TakeEnd::stopped;
   std::string error;
   bool writing = true;
   const auto end_early = [&](TakeEnd reason) {
-    writing = false;
+    writing = reason != TakeEnd::failed;
     end = reason;
     auto armed = CaptureStage::armed;
     capture_.compare_exchange_strong(armed, CaptureStage::stopping, std::memory_order_acq_rel);
@@ -275,35 +329,57 @@ void TakeRecorder::run(TakeOptions options, TakeFormat format, uint64_t limit) n
       state_ = TakeState::finalizing;
     }
   };
+  const auto write_silence = [](Track &track, uint64_t frames) {
+    const std::vector<float> silence(
+        static_cast<size_t>(std::min(frames, silence_chunk_frames)) * track.ring.channels(), 0.0f);
+    while (frames != 0) {
+      const uint64_t count = std::min(frames, silence_chunk_frames);
+      track.file.write_interleaved(silence.data(), count);
+      frames -= count;
+    }
+  };
   auto last_sync = std::chrono::steady_clock::now();
   for (;;) {
     const bool producer_done = capture_.load(std::memory_order_acquire) == CaptureStage::disarmed;
     try {
-      for (auto region = ring_.readable(); region.frames != 0; region = ring_.readable()) {
-        if (writing) {
-          file.write_interleaved(region.samples, std::min(region.frames, limit - file.frames()));
-          if (file.frames() == limit) {
-            end_early(TakeEnd::full);
+      bool full = false;
+      for (auto &track : tracks) {
+        for (auto region = track.ring.readable(); region.frames != 0;
+             region = track.ring.readable()) {
+          if (const uint64_t count = std::min(region.frames, limit - track.file.frames());
+              writing && count != 0) {
+            track.file.write_interleaved(region.samples, count);
+            full = full || track.file.frames() == limit;
           }
+          track.ring.consume(region.frames);
         }
-        ring_.consume(region.frames);
       }
-      if (producer_done && writing && ring_.pending_gap() != 0) {
-        uint64_t gap = ring_.pending_gap();
-        if (gap >= limit - file.frames()) {
-          gap = limit - file.frames();
-          end = TakeEnd::full;
+      if (full && end == TakeEnd::stopped) {
+        end_early(TakeEnd::full);
+      }
+      if (producer_done && writing) {
+        for (auto &track : tracks) {
+          uint64_t gap = track.ring.pending_gap();
+          if (gap != 0 && gap >= limit - track.file.frames()) {
+            gap = limit - track.file.frames();
+            end = TakeEnd::full;
+          }
+          write_silence(track, gap);
         }
-        const std::vector<float> silence(
-            static_cast<size_t>(std::min(gap, silence_chunk_frames)) * ring_.channels(), 0.0f);
-        while (gap != 0) {
-          const uint64_t count = std::min(gap, silence_chunk_frames);
-          file.write_interleaved(silence.data(), count);
-          gap -= count;
+      }
+      if (producer_done && end != TakeEnd::failed) {
+        // The output of the last captured block may never have arrived.
+        const uint64_t frames = tracks.front().file.frames();
+        for (auto &track : tracks) {
+          if (track.file.frames() < frames) {
+            write_silence(track, frames - track.file.frames());
+          }
         }
       }
       if (writing && std::chrono::steady_clock::now() - last_sync >= sync_interval) {
-        file.sync();
+        for (auto &track : tracks) {
+          track.file.sync();
+        }
         last_sync = std::chrono::steady_clock::now();
       }
     } catch (const std::exception &failure) {
@@ -319,17 +395,20 @@ void TakeRecorder::run(TakeOptions options, TakeFormat format, uint64_t limit) n
     });
   }
 
-  try {
-    file.close();
-  } catch (const std::exception &failure) {
-    if (end != TakeEnd::failed) {
-      error = failure.what();
-      end = TakeEnd::failed;
+  for (auto &track : tracks) {
+    try {
+      track.file.close();
+    } catch (const std::exception &failure) {
+      if (end != TakeEnd::failed) {
+        error = failure.what();
+        end = TakeEnd::failed;
+      }
     }
   }
-  const uint64_t frames = file.frames();
+  const uint64_t frames = tracks.front().file.frames();
   const uint64_t captured = captured_.load(std::memory_order_relaxed);
   const uint64_t dropped = ring_.dropped_frames();
+  const uint64_t processed_dropped = processed_file_ ? processed_ring_.dropped_frames() : 0;
   const uint64_t discontinuities = discontinuities_.load(std::memory_order_relaxed);
   if (end != TakeEnd::failed) {
     try {
@@ -343,6 +422,13 @@ void TakeRecorder::run(TakeOptions options, TakeFormat format, uint64_t limit) n
       sidecar["discontinuities"] = discontinuities;
       sidecar["bpm"] = captured != 0 ? first_bpm_.load(std::memory_order_relaxed) : options.bpm;
       sidecar["beat"] = captured != 0 ? first_beat_.load(std::memory_order_relaxed) : options.beat;
+      if (processed_file_) {
+        sidecar["processed"] = {{"file", options.processed_path.filename().string()},
+                                {"channels", take_processed_channels},
+                                {"frames", processed_file_->frames()},
+                                {"droppedFrames", processed_dropped},
+                                {"latencyFrames", options.processed_latency_frames}};
+      }
       sidecar["configuration"] = options.configuration.empty()
                                      ? nlohmann::ordered_json()
                                      : nlohmann::ordered_json::parse(options.configuration);
@@ -354,7 +440,7 @@ void TakeRecorder::run(TakeOptions options, TakeFormat format, uint64_t limit) n
   }
   std::lock_guard lock(mutex_);
   last_.frames = frames;
-  last_.dropped_frames = dropped;
+  last_.dropped_frames = std::max(dropped, processed_dropped);
   last_.discontinuities = discontinuities;
   last_.end = end;
   last_.error = error;

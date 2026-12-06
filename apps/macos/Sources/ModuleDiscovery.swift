@@ -109,6 +109,8 @@ struct ModuleManifest: Codable {
   var ui: UserInterface? = nil
   /// A cabinet's host-drawn microphone panel; see `CabinetPanelLayout`.
   var cabinetPanel: CabinetPanel? = nil
+  /// A Special FX module's host-drawn controls; see `ControlPanelLayout`.
+  var controlPanel: ControlPanel? = nil
   /// An amp's main-window background: a package-relative static PNG inside `resources`. Absent or
   /// null keeps the plain window colour.
   var windowBackground: String? = nil
@@ -462,6 +464,9 @@ enum ModuleDiscovery {
             try ModuleManifest.validateCabinetPanelKeys(
               try JSONSerialization.jsonObject(with: data))
             _ = try manifest.cabinetPanelLayout(relativeTo: package)
+            try ModuleManifest.validateControlPanelKeys(
+              try JSONSerialization.jsonObject(with: data))
+            _ = try manifest.controlPanelLayout()
             if let preview = manifest.cabinetPreview {
               let resource = try manifest.resource(preview, relativeTo: package)
               guard FileManager.default.fileExists(atPath: resource.path) else {

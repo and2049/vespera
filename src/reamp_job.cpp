@@ -61,7 +61,7 @@ void ReampJob::start(Request request) {
   }
   TempoSettings tempo;
   tempo.bpm = request.bpm;
-  if (!validate_tempo_settings(tempo)) {
+  if (!validate_tempo_settings(tempo) || !std::isfinite(request.beat)) {
     throw std::invalid_argument("Invalid reamp tempo");
   }
   if (request.block_size == 0 || request.block_size > offline_render_max_block_size) {
@@ -157,8 +157,9 @@ void ReampJob::run(Request request, std::unique_ptr<WavReader> reader,
     if (cancel_.load()) {
       outcome = State::cancelled;
     } else {
-      OfflineRenderer renderer(*graph, {static_cast<double>(format.sample_rate), request.block_size,
-                                        format.channels, 2, request.bpm, request.core_io});
+      OfflineRenderer renderer(*graph,
+                               {static_cast<double>(format.sample_rate), request.block_size,
+                                format.channels, 2, request.bpm, request.core_io, request.beat});
       for (const auto &node : graph->nodes()) {
         if (const auto status = graph->module_status(node.instance_id);
             status && status->kind == VS_STATUS_ERROR) {

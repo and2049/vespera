@@ -117,6 +117,12 @@ struct TakeControls<Messages: View>: View {
           Text(warning).foregroundStyle(Theme.warning).statusMessage()
         }
       }
+      Toggle(
+        "Record processed audio",
+        isOn: Binding(get: { takes.recordsProcessed }, set: { takes.setRecordsProcessed($0) })
+      )
+      .toggleStyle(SettingsCheckboxStyle())
+      .help("Also save what you hear, without the metronome, beside each take")
       switch takes.reamp {
       case .rendering(_, let progress):
         progressRow(progress, cancelling: false)
@@ -200,9 +206,10 @@ extension TakeController.Prompts {
       panel.allowedContentTypes = [.wav]
       return panel.runModal() == .OK ? panel.url : nil
     },
-    saveOutput: { name in
+    saveOutput: { name, folder in
       let panel = NSSavePanel()
       panel.title = "Save Reamp"
+      panel.directoryURL = folder
       panel.nameFieldStringValue = name
       panel.allowedContentTypes = [.wav]
       panel.canCreateDirectories = true

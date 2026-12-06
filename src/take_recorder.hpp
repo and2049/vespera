@@ -43,6 +43,11 @@ public:
   // Producer side. Never allocates, locks or blocks. `channels` holds channels() planar
   // pointers. Returns false when the block was dropped.
   bool push(const float *const *channels, uint32_t frames) noexcept;
+  // Producer side. Owes `frames` frames of silence ahead of the next block, without counting
+  // them as dropped.
+  void skip(uint32_t frames) noexcept {
+    gap_.store(gap_.load(std::memory_order_relaxed) + frames, std::memory_order_relaxed);
+  }
   // Frames of dropped blocks, including those already represented by inserted silence.
   uint64_t dropped_frames() const noexcept { return dropped_.load(std::memory_order_relaxed); }
   // Frames of dropped blocks not yet represented in the ring. Exact once the producer has
@@ -71,6 +76,9 @@ const char *to_string(TakeState state) noexcept;
 // Seconds of stream audio the ring between the audio callback and the file holds.
 inline constexpr uint32_t take_buffer_seconds = 4;
 
+// Channels of a take's processed file.
+inline constexpr uint32_t take_processed_channels = 2;
+
 struct TakeFormat {
   uint32_t sample_rate = 0;
   uint32_t channels = 0;
@@ -80,6 +88,10 @@ struct TakeFormat {
 
 struct TakeOptions {
   std::filesystem::path path;
+  // A second file for the processed output of the same blocks; empty records the input alone.
+  std::filesystem::path processed_path;
+  // How far the processed output lags the input when the take starts, for the sidecar.
+  uint64_t processed_latency_frames = 0;
   // JSON text copied into the sidecar's "configuration"; empty writes null.
   std::string configuration;
   // Written to the sidecar when the take ends before its first block.
@@ -98,10 +110,13 @@ struct TakeStatus {
   // recent one while idle or failed.
   bool has_take = false;
   std::filesystem::path path;
+  // Empty for a take without a processed file.
+  std::filesystem::path processed_path;
   uint32_t sample_rate = 0;
   uint32_t channels = 0;
   // Frames captured so far while recording or finalizing; frames in the file once it is closed.
   uint64_t frames = 0;
+  // The larger of the two files' counts when the take has a processed file.
   uint64_t dropped_frames = 0;
   uint64_t discontinuities = 0;
   TakeEnd end = TakeEnd::none;
@@ -120,6 +135,13 @@ struct TakeStatus {
 // as passed to capture(); the session passes the device input with non-finite samples replaced by
 // zero, as the live path processes them, so an offline replay of the take meets the same input. A
 // block the live path fails after capture() stays in the take.
+//
+// A take with a processed path also writes a stereo binary32 file of what the live path produced
+// for the same blocks: the callback passes each captured block's output to capture_output(), and
+// a captured block that never reaches it, because the live path failed it, is silence there. The
+// two files hold the same number of frames, frame i of one produced in the same block as frame i
+// of the other, so the processed audio lags the input by the live latency. Either file failing
+// fails the take, and the frame limit ends both together.
 //
 // Lifecycle: idle -> recording (start) -> finalizing (stop, frame limit or disk error) -> idle,
 // or failed after a disk error, which persists until the next start(); start() is accepted from
@@ -159,7 +181,17 @@ public:
     const CaptureStage stage = capture_.load(std::memory_order_acquire);
     if (stage != CaptureStage::disarmed) {
       capture_armed(stage, inputs, frames, beat, bpm, discontinuity);
+    } else {
+      awaited_output_ = 0;
     }
+  }
+  // Audio callback: whether the block last passed to capture() awaits its processed output.
+  bool wants_output() const noexcept { return awaited_output_ != 0; }
+  // Audio callback, after capture() in the same block and only while wants_output(): the
+  // block's take_processed_channels planar output channels.
+  void capture_output(const float *const *outputs) noexcept {
+    static_cast<void>(processed_ring_.push(outputs, awaited_output_));
+    awaited_output_ = 0;
   }
 
 private:
@@ -178,9 +210,14 @@ private:
   void join() noexcept;
 
   FrameRing ring_;
+  // Allocated only for a take with a processed file.
+  FrameRing processed_ring_;
   std::atomic<CaptureStage> capture_{CaptureStage::disarmed};
   // Callback-owned while armed; reset by the control thread before arming.
   bool started_ = false;
+  bool processed_ = false;
+  // Frames of the captured block whose output has not arrived; zero without a processed file.
+  uint32_t awaited_output_ = 0;
   std::atomic<uint64_t> captured_{0};
   std::atomic<uint64_t> discontinuities_{0};
   std::atomic<double> first_beat_{0};
@@ -193,6 +230,7 @@ private:
   uint64_t frame_limit_ = 0;
   // Owned by the writer thread while it runs.
   std::unique_ptr<WavWriter> file_;
+  std::unique_ptr<WavWriter> processed_file_;
   std::thread writer_;
 };
 
