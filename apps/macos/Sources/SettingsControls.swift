@@ -603,6 +603,7 @@ struct SettingsCheckboxStyle: ToggleStyle {
         .frame(width: metrics.checkbox_size, height: metrics.checkbox_size)
         if !labelHidden {
           configuration.label.font(Theme.font(metrics.font_size)).foregroundStyle(Theme.label)
+            .opacity(configuration.isOn ? 1 : Theme.offOpacity)
         }
       }
       .opacity(enabled ? 1 : Theme.disabledOpacity).contentShape(Rectangle())
@@ -639,6 +640,8 @@ struct SettingsButtonStyle: ButtonStyle {
 struct SettingsIconButton: View {
   let systemName: String
   let label: String
+  /// A colour that replaces the hover colours while the button shows something switched on.
+  var tint: Color? = nil
   let action: () -> Void
   @Environment(\.uiSize) private var size
   @Environment(\.isEnabled) private var enabled
@@ -649,7 +652,7 @@ struct SettingsIconButton: View {
     Button(action: action) {
       Image(systemName: systemName)
         .font(Theme.iconFont(metrics))
-        .foregroundStyle(hovered && enabled ? Theme.primary : Theme.secondary)
+        .foregroundStyle(tint ?? (hovered && enabled ? Theme.primary : Theme.secondary))
         .frame(width: metrics.control_height, height: metrics.control_height)
         .opacity(enabled ? 1 : Theme.disabledOpacity)
         .contentShape(Rectangle())

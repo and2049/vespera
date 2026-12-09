@@ -1,0 +1,27 @@
+{
+  "action": "start",
+  "beat": 12.5,
+  "blockSize": 128,
+  "bpm": 97,
+  "configuration": {
+    "amp": null,
+    "cabinet": [],
+    "eq": [],
+    "globals": {
+      "doublerEnabled": false,
+      "doublerTime": 6,
+      "gateEnabled": false,
+      "gateThreshold": -80,
+      "inputGain": 0,
+      "outputGain": 0,
+      "stereoInput": false,
+      "transpose": 0
+    },
+    "postFX": [],
+    "preFX": [],
+    "specialFX": []
+  },
+  "input": "/Users/Shared/vespera/Takes/2026-12-05/Take 2026-12-05 09.30.00.wav",
+  "op": "reamp",
+  "output": "/private/tmp/vespera reamp 6F1C2E1A-0000-4000-8000-000000000000.wav"
+}

@@ -43,6 +43,12 @@ if(BUILD_TESTING)
     vespera_dsp_warnings(vespera_dsp_${suite}_test)
     add_test(NAME dsp_${suite} COMMAND vespera_dsp_${suite}_test)
   endforeach()
+  add_executable(vespera_dsp_pitch_test tests/pitch_test.cpp
+    ../tests/support/allocation_counter.cpp)
+  target_include_directories(vespera_dsp_pitch_test PRIVATE ../tests/support)
+  target_link_libraries(vespera_dsp_pitch_test PRIVATE vespera::dsp)
+  vespera_dsp_warnings(vespera_dsp_pitch_test)
+  add_test(NAME dsp_pitch COMMAND vespera_dsp_pitch_test)
 endif()
 
 if(VESPERA_DSP_BENCH)

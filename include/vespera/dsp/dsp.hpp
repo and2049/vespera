@@ -13,6 +13,7 @@
 #include <vespera/dsp/history.hpp>
 #include <vespera/dsp/oscillator.hpp>
 #include <vespera/dsp/oversampling.hpp>
+#include <vespera/dsp/pitch.hpp>
 #include <vespera/dsp/response.hpp>
 #include <vespera/dsp/shaping.hpp>
 #include <vespera/dsp/smoothing.hpp>

@@ -3,7 +3,7 @@ import Foundation
 import ModuleSDK
 
 /// Every request the audio bridge accepts, named by the `op` field its JSON carries.
-enum BridgeOp: String {
+enum BridgeOp: String, CaseIterable {
   case devices
   case status
   case start
@@ -22,6 +22,7 @@ enum BridgeOp: String {
   case globals
   case record
   case reamp
+  case tuner
 }
 
 final class AudioBridge {
@@ -63,10 +64,12 @@ final class AudioBridge {
     dlclose(library)
   }
 
-  func request(_ object: [String: Any]) throws -> Data {
-    let input = try JSONSerialization.data(withJSONObject: object)
-    let text = String(decoding: input, as: UTF8.self)
-    guard let reply = text.withCString({ api.pointee.request(instance, $0) }) else {
+  func send<Request: BridgeRequest>(_ request: Request) throws -> Request.Reply {
+    let text = String(decoding: try request.wireData(), as: UTF8.self)
+    let reply = Signposts.interval("Bridge request", Request.op.rawValue) {
+      text.withCString { api.pointee.request(instance, $0) }
+    }
+    guard let reply else {
       throw AmpError.message("Audio backend returned no response.")
     }
     let data = Data(String(cString: reply).utf8)
@@ -74,17 +77,10 @@ final class AudioBridge {
     guard envelope?["ok"] as? Bool == true else {
       throw AmpError.message(envelope?["error"] as? String ?? "Audio request failed.")
     }
-    return try JSONSerialization.data(
+    let value = try JSONSerialization.data(
       withJSONObject: envelope?["value"] ?? NSNull(), options: [.fragmentsAllowed])
-  }
-
-  func request(_ op: BridgeOp, _ fields: [String: Any] = [:]) throws -> Data {
-    var object = fields
-    object["op"] = op.rawValue
-    return try request(object)
-  }
-
-  static func object<T: Encodable>(_ value: T) throws -> Any {
-    try JSONSerialization.jsonObject(with: JSONEncoder().encode(value))
+    return try JSONDecoder().decode(Request.Reply.self, from: value)
   }
 }
+
+extension AudioBridge: BridgeSender {}

@@ -101,6 +101,9 @@ typedef struct probe_control {
   probe_op_record ops[PROBE_MAX_OPS];
   uint32_t event_count;
   probe_event_record events[PROBE_MAX_EVENTS];
+  /* The pthread_self() of each instance's last prepare and of its destroy, as integers. */
+  uint64_t prepare_threads[PROBE_MAX_INSTANCES];
+  uint64_t destroy_threads[PROBE_MAX_INSTANCES];
 } probe_control;
 
 typedef probe_control *(*probe_control_fn)(void);

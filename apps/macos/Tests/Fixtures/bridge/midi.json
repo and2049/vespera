@@ -1,0 +1,6 @@
+{
+  "channel": 1,
+  "op": "midi",
+  "slot": "specialFX",
+  "source": 0
+}

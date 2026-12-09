@@ -263,14 +263,9 @@ struct ModuleManifest: Codable {
 
   /// What an audio description carries for the module's routes, unresolved: the static
   /// placement and routing, or the selector for the audio side to resolve.
-  func routeDescription() throws -> [String: Any] {
-    func object<T: Encodable>(_ value: T) throws -> Any {
-      try JSONSerialization.jsonObject(with: JSONEncoder().encode(value))
-    }
-    if let routingSelector { return ["routingSelector": try object(routingSelector)] }
-    var description: [String: Any] = ["placement": try specialFXPlacement().rawValue]
-    if let routing { description["routing"] = try object(routing) }
-    return description
+  func routeDescription() throws -> SpecialFXRouteDescription {
+    if let routingSelector { return .selector(routingSelector) }
+    return .fixed(try specialFXPlacement(), routing)
   }
 
   /// The declared window background after the checks discovery makes for every package: an amp's
@@ -639,6 +634,12 @@ enum WindowBackgroundImage {
 
   /// Fully decodes the image once into an immutable bitmap, so drawing never decodes it again.
   static func decode(_ url: URL) throws -> CGImage {
+    try Signposts.interval("Decode window background", url.lastPathComponent) {
+      try decodeImage(url)
+    }
+  }
+
+  private static func decodeImage(_ url: URL) throws -> CGImage {
     let data = try Data(contentsOf: url, options: .alwaysMapped)
     let header = try header(in: data.prefix(headerSize), url)
     try validateChunks(data, header, url)

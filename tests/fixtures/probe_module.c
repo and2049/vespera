@@ -1,6 +1,7 @@
 #include "probe_control.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 
@@ -42,6 +43,7 @@ static vs_result probe_create(void **out) {
 static void probe_destroy(void *opaque) {
   probe_instance *instance = (probe_instance *)opaque;
   record_op(PROBE_OP_DESTROY, instance->ordinal);
+  control.destroy_threads[instance->ordinal] = (uint64_t)(uintptr_t)pthread_self();
   control.live_instances--;
   free(instance);
 }
@@ -50,6 +52,7 @@ static vs_result probe_prepare(void *opaque, const vs_prepare_info *info,
                                vs_module_timing *timing) {
   probe_instance *instance = (probe_instance *)opaque;
   record_op(PROBE_OP_PREPARE, instance->ordinal);
+  control.prepare_threads[instance->ordinal] = (uint64_t)(uintptr_t)pthread_self();
   control.last_prepare[instance->ordinal] = *info;
   if (instance->ordinal == control.fail_prepare_instance) {
     return VS_ERROR_UNSUPPORTED;

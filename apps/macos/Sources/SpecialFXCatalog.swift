@@ -15,7 +15,7 @@ final class SpecialFXCatalog: ObservableObject {
   @Published private(set) var error: String?
   /// Receives the whole Special FX section a change of `active` would process; throwing rejects
   /// the change.
-  var onChange: (([[String: Any]]) throws -> Void)?
+  var onChange: (([ModuleDescription]) throws -> Void)?
 
   var shownModule: LoadedModule? {
     modules.indices.contains(shownIndex) ? modules[shownIndex] : nil
@@ -132,22 +132,16 @@ final class SpecialFXCatalog: ObservableObject {
   func audioDescriptions(
     active: Set<String>? = nil, staged: [String: StagedModuleSettings] = [:],
     power: (id: String, value: Float)? = nil
-  ) throws -> [[String: Any]] {
+  ) throws -> [ModuleDescription] {
     let active = active ?? self.active
     return try modules.filter { active.contains($0.id) }.map { module in
       var description =
         try staged[module.id].map { try module.audioDescription($0) }
         ?? module.audioDescription()
-      description["slot"] = Self.slot(module.id)
-      description.merge(module.routeDescription) { _, route in route }
-      if let power, power.id == module.id,
-        var parameters = description["parameters"] as? [[String: Any]]
-      {
-        for index in parameters.indices
-        where parameters[index]["id"] as? UInt32 == module.bypassParameter {
-          parameters[index]["value"] = power.value
-        }
-        description["parameters"] = parameters
+      description.slot = Self.slot(module.id)
+      description.route = module.routeDescription
+      if let power, power.id == module.id {
+        description.setParameter(module.bypassParameter, to: power.value)
       }
       return description
     }

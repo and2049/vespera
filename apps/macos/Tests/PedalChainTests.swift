@@ -23,7 +23,7 @@ private final class ChainFixture {
         category: position.rawValue, id: "org.example.rack", boardWidth: 4, parent: root),
     ]
     board = PedalCatalog(position: position, directory: root)
-    board.onChange = { [unowned self] in changes.append($0) }
+    board.onChange = { [unowned self] in changes.append(try wireArray($0)) }
   }
 
   deinit { try? FileManager.default.removeItem(at: root) }
@@ -34,7 +34,8 @@ private final class ChainFixture {
 
   /// The audio-relevant state: descriptions serialized with sorted keys.
   func audioState() throws -> Data {
-    try JSONSerialization.data(withJSONObject: board.audioDescriptions(), options: .sortedKeys)
+    try JSONSerialization.data(
+      withJSONObject: wireArray(board.audioDescriptions()), options: .sortedKeys)
   }
 }
 
@@ -67,7 +68,7 @@ private final class ChainFixture {
   #expect(try fixture.audioState() == before)
   #expect(zip(board.chain.map(\.module), modules).allSatisfy { $0 === $1 })
   #expect(try board.chain[0].module.value(2) == 0.8)
-  let slots = try board.audioDescriptions().map { $0["slot"] as? String }
+  let slots = try wireArray(board.audioDescriptions()).map { $0["slot"] as? String }
   #expect(slots == board.chain.map(\.id))
 }
 
@@ -127,9 +128,9 @@ private final class ChainFixture {
   #expect(description[1]["bypassed"] as? Bool == true)
   board.move(b, to: 0)
   #expect(board.instance(b)?.bypassed == true)
-  #expect(try board.audioDescriptions()[0]["bypassed"] as? Bool == true)
+  #expect(try wireArray(board.audioDescriptions())[0]["bypassed"] as? Bool == true)
   board.setBypassed(b, false)
-  #expect(try board.audioDescriptions()[0]["bypassed"] == nil)
+  #expect(try wireArray(board.audioDescriptions())[0]["bypassed"] == nil)
 
   let changes = fixture.changes.count
   try board.instance(a)?.module.setValue(1, 1)
@@ -141,7 +142,7 @@ private final class ChainFixture {
   #expect(parameters.count == 1 && parameters[0].0 == a && parameters[0].1 == 1)
   #expect(parameters[0].2 == 0)
   #expect(fixture.changes.count == changes)
-  #expect(try board.audioDescriptions().map { $0["slot"] as? String } == [b, rack, a])
+  #expect(try wireArray(board.audioDescriptions()).map { $0["slot"] as? String } == [b, rack, a])
 }
 
 @MainActor
@@ -185,7 +186,7 @@ private final class ChainFixture {
   board.onParameterChange = { _, _, _ in parameters += 1 }
   board.setBypassed(instance.id, true)
   #expect(parameters == 0 && board.instance(instance.id)?.bypassed == true)
-  #expect(try board.audioDescriptions()[0]["bypassed"] as? Bool == true)
+  #expect(try wireArray(board.audioDescriptions())[0]["bypassed"] as? Bool == true)
   #expect(try board.chain[0].module.value(1) == 0)
 }
 
@@ -204,7 +205,7 @@ private final class ChainFixture {
   #expect(changes == [2] && board.instance(instance.id)?.bypassed == true)
   #expect(try board.chain[0].module.value(2) == 0)
   #expect(try board.chain[0].module.value(1) == 0)
-  #expect(try board.audioDescriptions()[0]["bypassed"] == nil)
+  #expect(try wireArray(board.audioDescriptions())[0]["bypassed"] == nil)
   board.setBypassed(instance.id, false)
   #expect(changes == [2, 2] && board.instance(instance.id)?.bypassed == false)
   #expect(try board.chain[0].module.value(2) == 1)

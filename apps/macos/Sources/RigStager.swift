@@ -30,7 +30,7 @@ final class RigStager {
     /// since the module's state interface accepted their schema).
     let notices: [String]
     /// The single audio request replacing every module section and the global controls.
-    let request: [String: Any]
+    let request: PresetRequest
   }
 
   private let amps: AmpCatalog
@@ -41,7 +41,7 @@ final class RigStager {
   /// Settings carried from the last rig that loaded, for modules it described that are no
   /// longer installed, so saving it again keeps them.
   private var unavailable = UnavailableSettings()
-  private let submit: ([String: Any]) throws -> Void
+  private let submit: (PresetRequest) throws -> Void
   /// Publishes a committed rig's globals and clears anything the owner would send on its behalf.
   private let commit: (StagedRig) -> Void
   /// Stops running audio that may no longer match the controls; false when audio was not
@@ -52,7 +52,7 @@ final class RigStager {
   init(
     amps: AmpCatalog, cabinets: CabinetCatalog, preFX: PedalCatalog, postFX: PedalCatalog,
     specialFX: SpecialFXCatalog,
-    submit: @escaping ([String: Any]) throws -> Void,
+    submit: @escaping (PresetRequest) throws -> Void,
     commit: @escaping (StagedRig) -> Void,
     stopIfRunning: @escaping () -> Bool,
     report: @escaping (Error) -> Void
@@ -69,37 +69,34 @@ final class RigStager {
   }
 
   /// The cabinet section of a rig request; empty when no cabinet is linked.
-  static func cabinetDescription(_ cabinet: LoadedModule?) throws -> [[String: Any]] {
+  static func cabinetDescription(_ cabinet: LoadedModule?) throws -> [ModuleDescription] {
     guard let cabinet else { return [] }
     var result = try cabinet.audioDescription()
-    result["slot"] = "cabinet"
+    result.slot = "cabinet"
     return [result]
   }
 
   /// The amp-owned EQ section of a rig request; empty when the amp declares no EQ.
-  static func equalizerDescription(_ amp: LoadedModule?) throws -> [[String: Any]] {
+  static func equalizerDescription(_ amp: LoadedModule?) throws -> [ModuleDescription] {
     guard let equalizer = amp?.equalizer else { return [] }
     var result = try equalizer.audioDescription()
-    result["slot"] = "eq"
+    result.slot = "eq"
     return [result]
   }
 
   /// The module sections and global controls audio starts with: what is currently shown.
-  func startConfiguration(globals: GlobalControlSettings) throws -> [String: Any] {
-    [
-      "amp": try amps.activeAmp?.audioDescription() ?? NSNull(),
-      "cabinet": try Self.cabinetDescription(cabinets.activeCabinet),
-      "eq": try Self.equalizerDescription(amps.activeAmp),
-      "specialFX": try specialFX.audioDescriptions(), "preFX": try preFX.audioDescriptions(),
-      "postFX": try postFX.audioDescriptions(), "globals": try AudioBridge.object(globals),
-    ]
+  func startConfiguration(globals: GlobalControlSettings) throws -> RigConfiguration {
+    RigConfiguration(
+      amp: try amps.activeAmp?.audioDescription(),
+      cabinet: try Self.cabinetDescription(cabinets.activeCabinet),
+      eq: try Self.equalizerDescription(amps.activeAmp),
+      specialFX: try specialFX.audioDescriptions(), preFX: try preFX.audioDescriptions(),
+      postFX: try postFX.audioDescriptions(), globals: globals)
   }
 
   /// The preset request describing what is currently shown, used to restore the audio side.
-  func currentRigRequest(globals: GlobalControlSettings) throws -> [String: Any] {
-    var request = try startConfiguration(globals: globals)
-    request["op"] = BridgeOp.preset.rawValue
-    return request
+  func currentRigRequest(globals: GlobalControlSettings) throws -> PresetRequest {
+    PresetRequest(rig: try startConfiguration(globals: globals))
   }
 
   func captureRig(globals: GlobalControlSettings) throws -> RigSnapshot {
@@ -196,19 +193,19 @@ final class RigStager {
     }
     let nextGlobals = rig.globals.applied(to: globals)
 
-    let request: [String: Any] = [
-      "op": BridgeOp.preset.rawValue,
-      "amp": try amp.flatMap { amp in try ampSettings[amp.id].map { try amp.audioDescription($0) } }
-        ?? NSNull(),
-      "cabinet": try described(
-        cabinet, cabinet.flatMap { cabinetSettings[$0.id] }, slot: "cabinet"),
-      "eq": try described(amp?.equalizer, amp.flatMap { equalizerSettings[$0.id] }, slot: "eq"),
-      "specialFX": try specialFX.audioDescriptions(
-        active: specialFXActive, staged: specialFXSettings),
-      "preFX": try preFX.descriptions(preBoard.chain),
-      "postFX": try postFX.descriptions(postBoard.chain),
-      "globals": try AudioBridge.object(nextGlobals),
-    ]
+    let request = PresetRequest(
+      rig: RigConfiguration(
+        amp: try amp.flatMap { amp in
+          try ampSettings[amp.id].map { try amp.audioDescription($0) }
+        },
+        cabinet: try described(
+          cabinet, cabinet.flatMap { cabinetSettings[$0.id] }, slot: "cabinet"),
+        eq: try described(amp?.equalizer, amp.flatMap { equalizerSettings[$0.id] }, slot: "eq"),
+        specialFX: try specialFX.audioDescriptions(
+          active: specialFXActive, staged: specialFXSettings),
+        preFX: try preFX.descriptions(preBoard.chain),
+        postFX: try postFX.descriptions(postBoard.chain),
+        globals: nextGlobals))
     return StagedRig(
       settings: settings, ampIndex: ampIndex, cabinetSelection: cabinetSelection,
       specialFXShown: specialFXShown, specialFXActive: specialFXActive, preFX: preBoard,
@@ -329,11 +326,11 @@ final class RigStager {
 
   /// `module`'s audio description carrying `staged` settings under `slot`.
   private func described(_ module: LoadedModule?, _ staged: StagedModuleSettings?, slot: String)
-    throws -> [[String: Any]]
+    throws -> [ModuleDescription]
   {
     guard let module, let staged else { return [] }
     var description = try module.audioDescription(staged)
-    description["slot"] = slot
+    description.slot = slot
     return [description]
   }
 }

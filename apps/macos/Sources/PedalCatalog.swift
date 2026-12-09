@@ -211,7 +211,6 @@ final class PedalCatalog: ObservableObject {
     case pre = "pre-fx"
     case post = "post-fx"
     var title: String { self == .pre ? "Pre FX" : "Post FX" }
-    var operation: BridgeOp { self == .pre ? .preFX : .postFX }
     /// Instances in a board's initial chain. These are the instances legacy index-based
     /// identities, and the MIDI mappings saved against them, refer to.
     var initialInstances: Int { self == .pre ? 4 : 3 }
@@ -232,7 +231,7 @@ final class PedalCatalog: ObservableObject {
   @Published private(set) var editors = PedalEditorLayout()
   @Published private(set) var error: String?
   /// Receives the full chain's audio descriptions for each chain change; throwing rejects it.
-  var onChange: (([[String: Any]]) throws -> Void)?
+  var onChange: (([ModuleDescription]) throws -> Void)?
   var onParameterChange: ((String, UInt32, Float) throws -> Void)?
   var timing: ModuleTiming? {
     didSet { for instance in chain + drafts { instance.module.timing = timing } }
@@ -327,21 +326,14 @@ final class PedalCatalog: ObservableObject {
   }
 
   func descriptions(_ chain: [PedalInstance], power: (id: String, value: Float)? = nil)
-    throws -> [[String: Any]]
+    throws -> [ModuleDescription]
   {
     try chain.map { instance in
       var description = try instance.module.audioDescription()
-      description["slot"] = instance.id
-      if instance.hostBypassed { description["bypassed"] = true }
-      if let power, power.id == instance.id,
-        var parameters = description["parameters"]
-          as? [[String: Any]]
-      {
-        for index in parameters.indices
-        where parameters[index]["id"] as? UInt32 == instance.module.bypassParameter {
-          parameters[index]["value"] = power.value
-        }
-        description["parameters"] = parameters
+      description.slot = instance.id
+      if instance.hostBypassed { description.bypassed = true }
+      if let power, power.id == instance.id {
+        description.setParameter(instance.module.bypassParameter, to: power.value)
       }
       return description
     }
@@ -349,7 +341,7 @@ final class PedalCatalog: ObservableObject {
 
   /// Audio descriptions of the whole chain in processing order, including bypassed instances and
   /// instances whose editors are not shown. Drafts are never included.
-  func audioDescriptions() throws -> [[String: Any]] { try descriptions(chain) }
+  func audioDescriptions() throws -> [ModuleDescription] { try descriptions(chain) }
 
   /// Installed modules grouped by plugin family, for adding to the chain.
   static func libraryOptions(_ choices: [PedalModuleChoice]) -> [SettingsOption] {

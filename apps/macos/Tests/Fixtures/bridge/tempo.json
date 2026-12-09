@@ -1,0 +1,8 @@
+{
+  "op": "tempo",
+  "tempo": {
+    "bpm": 132,
+    "enabled": false,
+    "level": -18
+  }
+}

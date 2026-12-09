@@ -110,6 +110,8 @@ enum Theme {
   static let clip = role { $0.status_clip }
 
   static let disabledOpacity = VS_UI_OPACITY_DISABLED
+  /// Dims the name of something that is switched off but can still be switched on.
+  static let offOpacity = 0.5
   static let pressedOpacity = VS_UI_OPACITY_PRESSED
   static let borderWidth = CGFloat(VS_UI_BORDER_WIDTH)
   static let focusWidth = CGFloat(VS_UI_FOCUS_WIDTH)

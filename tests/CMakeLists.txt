@@ -174,6 +174,9 @@ vespera_bridge_test(app_audio app_audio_test.cpp FIXTURES vespera_fixture_gain v
   vespera_fixture_tempo vespera_fixture_shared_a vespera_fixture_shared_b
   vespera_fixture_pedal_offset_bypass vespera_fixture_shared_lead ${special_fixtures})
 
+vespera_bridge_test(app_audio_wire app_audio_wire_test.cpp)
+target_compile_definitions(vespera_app_audio_wire_test PRIVATE
+  VESPERA_BRIDGE_FIXTURES="${PROJECT_SOURCE_DIR}/apps/macos/Tests/Fixtures/bridge")
 vespera_bridge_test(app_audio_reamp app_audio_reamp_test.cpp FIXTURES vespera_fixture_gain)
 set_tests_properties(app_audio_reamp PROPERTIES TIMEOUT 120)
 
@@ -262,6 +265,21 @@ set_tests_properties(app_audio_native_branch PROPERTIES TIMEOUT 30)
 vespera_bridge_test(take_reamp_parity take_reamp_parity_test.cpp FIXTURES vespera_fixture_gain
   vespera_fixture_delay vespera_fixture_tempo)
 set_tests_properties(take_reamp_parity PROPERTIES TIMEOUT 300)
+
+add_executable(vespera_tuner_tap_test tuner_tap_test.cpp fake_audio_engine.cpp
+  support/allocation_counter.cpp ${PROJECT_SOURCE_DIR}/src/audio_session.cpp)
+target_include_directories(vespera_tuner_tap_test PRIVATE ${PROJECT_SOURCE_DIR}/src
+  $<TARGET_PROPERTY:audio_engine,INTERFACE_INCLUDE_DIRECTORIES>)
+target_link_libraries(vespera_tuner_tap_test PRIVATE vespera_runtime vespera_core_io)
+vespera_warnings(vespera_tuner_tap_test)
+add_test(NAME tuner_tap COMMAND vespera_tuner_tap_test)
+
+vespera_bridge_test(app_audio_tuner app_audio_tuner_test.cpp)
+
+vespera_fixture(vespera_fixture_timing fixtures/timing_module.cpp)
+vespera_bridge_test(app_audio_crossfade app_audio_crossfade_test.cpp FIXTURES vespera_fixture_gain
+  vespera_fixture_probe vespera_fixture_timing vespera_fixture_midi_special_0)
+set_tests_properties(app_audio_crossfade PROPERTIES TIMEOUT 120)
 
 # Executables that compile the audio session directly also need its take recorder.
 get_property(session_targets DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY BUILDSYSTEM_TARGETS)

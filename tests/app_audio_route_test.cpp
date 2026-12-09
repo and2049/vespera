@@ -78,12 +78,12 @@ int main(int argc, char **argv) {
     check(send({{"op", "start"}, {"configuration", config}}).at("ok"));
     std::array<float, 128> input{}, left{}, right{};
     input.fill(0.1f);
-    uint64_t position = 0;
+    // Continues the timeline of the blocks rendered while a rig fades in, so live edits queued
+    // after a switch are not dropped as belonging to a broken timeline.
     auto output = [&](std::source_location location = std::source_location::current()) {
-      check(fake_ae::invoke(input.data(), left.data(), right.data(), 128, position) ==
-                AE_PROCESS_OK,
+      check(fake_ae::invoke(input.data(), left.data(), right.data(), 128,
+                            fake_ae::control().next_frame_position) == AE_PROCESS_OK,
             location);
-      position += 128;
       return left[127];
     };
     // Smoothed knobs and the graph's 10 ms branch gain ramps settle within a few blocks.
@@ -312,7 +312,7 @@ int main(int argc, char **argv) {
     const auto edited_branch = chain.expected(0.1f, 31, {{4, shifted(edited, 1), .7f}});
     check(send({{"op", "parameter"}, {"slot", "specialFX.test.route.a"}, {"id", 4}, {"value", 1}})
               .at("ok"));
-    check(generation() != before && control.stop_calls == stops + 1);
+    check(generation() != before && control.stop_calls == stops);
     check(near(output(), edited_branch));
 
     // A value within the same route is a live event.
@@ -335,8 +335,9 @@ int main(int argc, char **argv) {
     check(parameter("specialFX.test.route.a", 4, 0).at("ok"));
     check(near(output(), chain.expected(0.1f, 31, {{0, edited, {}}})));
     stops = control.stop_calls;
+    before = generation();
     check(parameter("specialFX.test.route.a", 1, 0).at("ok"));
-    check(control.stop_calls == stops + 1);
+    check(generation() != before && control.stop_calls == stops);
     check(near(output(), chain.expected(0.1f, 31, {})));
     check(parameter("specialFX.test.route.a", 1, 1).at("ok"));
     check(near(output(), chain.expected(0.1f, 31, {{0, edited, {}}})));

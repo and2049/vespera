@@ -1,5 +1,6 @@
 #include <vespera/app_audio.h>
 #include <vespera/audio_session.hpp>
+#include <vespera/dsp/pitch.hpp>
 #include <vespera/file_content.hpp>
 #include <vespera/graph_loader.hpp>
 #include <vespera/host_services.hpp>
@@ -24,6 +25,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
@@ -34,6 +36,9 @@
 namespace {
 using Json = nlohmann::json;
 using namespace vespera;
+
+// While audio runs, a new rig fades in over this long instead of interrupting the stream.
+constexpr double rig_crossfade_seconds = 0.030;
 
 CoreIoSettings core_settings(const Json &j) {
   CoreIoSettings result;
@@ -469,6 +474,43 @@ void validate_configuration(const Json &configuration) {
   }
 }
 
+// Pitch analysis of the tuner's raw input channels. The reading is the louder channel's.
+// Analyses each input channel and reports the louder one, changing channel only when the other
+// is clearly louder so two inputs at similar levels do not alternate.
+struct TunerAnalysis {
+  void prepare(double sample_rate, size_t channels) {
+    count = std::min(channels, tuners.size());
+    for (size_t channel = 0; channel < count; ++channel) {
+      tuners[channel].prepare(sample_rate);
+    }
+    chosen = 0;
+  }
+  void reset() {
+    for (auto &tuner : tuners) {
+      tuner.reset();
+    }
+    chosen = 0;
+  }
+  void push(size_t channel, std::span<const float> samples) {
+    if (channel >= count) {
+      return;
+    }
+    tuners[channel].push(samples);
+    const size_t other = 1 - chosen;
+    if (other < count && tuners[other].level() > 2.0f * tuners[chosen].level()) {
+      chosen = other;
+    }
+  }
+  std::optional<float> frequency() const { return tuners[chosen].frequency(); }
+
+  std::array<dsp::Tuner, 2> tuners;
+  size_t count = 0;
+  size_t chosen = 0;
+};
+
+// Newest frames of input one status request hands the tuner analysis, bounding its work.
+constexpr size_t tuner_read_frames = 8192;
+
 struct AppAudio {
   // Declared first so that every graph has released its modules, closing their work, and idle
   // plugin instances are disposed after every graph has released them.
@@ -520,14 +562,23 @@ struct AppAudio {
     std::optional<Rig> rig;
   };
   // The lifecycle of one desired configuration travelling toward the audible graph. `loading`
-  // carries the desired configuration and its off-thread rig; `failed` carries the reason the
-  // last candidate did not activate and the previous audio stayed active. Transitions happen
-  // only in swap (idle or failed -> loading), advance_candidate (loading -> idle or failed),
-  // close (any -> idle) and the cancelCandidate request. The struct also owns the graph the
-  // last swap retired, which only the loader destroys, and the bookkeeping of slots that still
+  // carries the desired configuration and its off-thread rig; `crossfading` carries in `fade` a
+  // configuration whose graph the running stream is fading in, adopted as the active rig once
+  // the session has retired the previous graph; `failed` carries the reason the last candidate
+  // did not activate and the previous audio stayed active. Transitions happen only in swap (idle
+  // or failed -> loading; a configuration submitted while crossfading waits in `desired`),
+  // advance_candidate (loading -> crossfading, idle or failed), conclude_fade (crossfading ->
+  // idle, loading when a configuration waits, or failed when the stream needs recovery), close
+  // (any -> idle) and the cancelCandidate request. The struct also owns the graph the last
+  // activation retired, which only the loader destroys, and the bookkeeping of slots that still
   // owe a timing-driven reprepare.
   struct Candidate {
-    enum class Phase : uint8_t { idle, loading, failed };
+    enum class Phase : uint8_t { idle, loading, crossfading, failed };
+    struct Fade {
+      uint64_t generation = 0;
+      Json desired;
+      Rig rig;
+    };
     Phase phase = Phase::idle;
     uint64_t generation = 0;
     Json desired;
@@ -538,9 +589,13 @@ struct AppAudio {
     std::map<std::string, size_t> timing_attempts;
     std::set<std::string> timing_pending;
     std::optional<std::chrono::steady_clock::time_point> last_timing_preparation;
+    std::optional<Fade> fade;
 
     bool loading() const { return phase == Phase::loading; }
+    bool crossfading() const { return phase == Phase::crossfading; }
     bool failed() const { return phase == Phase::failed; }
+    // A configuration is still on its way to the audible graph.
+    bool pending() const { return loading() || crossfading(); }
   };
   Candidate candidate;
   uint64_t active_generation = 0;
@@ -558,11 +613,19 @@ struct AppAudio {
   std::map<NodeId, ModuleStatus> module_statuses;
   bool module_statuses_stale = true;
   std::map<NodeId, std::chrono::steady_clock::time_point> timing_logged;
+  // What the app asked of the tuner; the session keeps it across streams and open() reapplies it.
+  enum class Tuner { off, listening, muting };
+  Tuner tuner = Tuner::off;
+  TunerAnalysis tuner_analysis;
+  // The sample rate and channel count tuner_analysis was prepared for; zero before the first.
+  std::pair<uint32_t, uint32_t> tuner_format{0, 0};
+  std::array<std::vector<float>, 2> tuner_input{std::vector<float>(tuner_read_frames),
+                                                std::vector<float>(tuner_read_frames)};
 
   AppAudio() { services->set_log_sink(log_line); }
   ~AppAudio() {
     busy.store(true);
-    loader.retire(candidate.retiring);
+    retire_graphs();
     loader.request_stop();
     reamp.cancel();
 #if defined(__APPLE__)
@@ -592,9 +655,26 @@ struct AppAudio {
   AppAudio(const AppAudio &) = delete;
   AppAudio &operator=(const AppAudio &) = delete;
 
+  // Hands the loader the graphs the bridge and the session retired; false while one still waits
+  // for a free retirement slot.
+  bool retire_graphs() {
+    for (;;) {
+      if (!candidate.retiring) {
+        candidate.retiring = session.take_retired_graph();
+      }
+      if (!candidate.retiring) {
+        return true;
+      }
+      if (!loader.retire(candidate.retiring)) {
+        return false;
+      }
+    }
+  }
+
   void close() {
     loader.cancel();
     candidate.phase = Candidate::Phase::idle;
+    candidate.fade.reset();
     candidate.desired = nullptr;
     candidate.loaded.reset();
     candidate.error.clear();
@@ -605,7 +685,7 @@ struct AppAudio {
     if (session.close() != CloseResult::closed) {
       throw std::runtime_error("Audio stream could not close safely");
     }
-    loader.retire(candidate.retiring);
+    retire_graphs();
     active_generation = 0;
     active_configuration = nullptr;
     node = invalid_node_id;
@@ -649,6 +729,7 @@ struct AppAudio {
     pedal_nodes.clear();
     pedal_order.clear();
     session.prepare(config);
+    apply_tuner();
     module_statuses_stale = true;
     tempo = config.tempo;
     swap(j);
@@ -823,7 +904,9 @@ struct AppAudio {
           }
           return built;
         });
-    candidate.phase = Candidate::Phase::loading;
+    if (!candidate.crossfading()) {
+      candidate.phase = Candidate::Phase::loading;
+    }
     candidate.generation = generation;
     candidate.desired = j;
     candidate.loaded = std::move(loaded);
@@ -833,9 +916,72 @@ struct AppAudio {
     return true;
   }
 
+  // Hands a staged candidate to the running stream, which crossfades to it with the settings it
+  // carries; false, leaving `staged` and `rig` untouched, when the session refuses it.
+  bool begin_fade(AudioSession::StagedGraph &staged, uint64_t generation, Rig &rig) {
+    const auto frames = static_cast<uint32_t>(
+        std::clamp<long>(std::lround(session.stream_info().sample_rate * rig_crossfade_seconds), 1,
+                         session.max_transition_frames()));
+    // Notes still queued for the old graph are discarded when the stream adopts the new one, and
+    // none may arrive addressed to the old graph's nodes until the fade has concluded.
+    midi.disconnect();
+    try {
+      const auto next_core = core_settings(candidate.desired.value("globals", Json::object()));
+      const auto next_tempo = tempo_settings(candidate.desired.value("tempo", Json::object()));
+      session.request_staged_replacement(staged, frames, next_core, next_tempo);
+    } catch (const std::exception &) {
+      return false;
+    }
+    candidate.fade = Candidate::Fade{generation, std::move(candidate.desired), std::move(rig)};
+    candidate.phase = Candidate::Phase::crossfading;
+    candidate.desired = nullptr;
+    candidate.loaded.reset();
+    candidate.error.clear();
+    pending_core.reset();
+    pending_tempo.reset();
+    return true;
+  }
+
+  // Makes the fading rig the active one once the session has retired the previous graph; false
+  // while the fade is still in flight.
+  bool conclude_fade() {
+    if (session.state() != SessionState::running) {
+      // Stopping and closing end the fade themselves, so only recovery leaves one unfinished.
+      candidate.fade.reset();
+      candidate.phase = Candidate::Phase::failed;
+      candidate.error = "Audio stopped while switching rigs";
+      candidate.desired = nullptr;
+      candidate.loaded.reset();
+      return true;
+    }
+    if (session.graph_transition_state() != GraphTransitionState::idle) {
+      return false;
+    }
+    auto fade = std::move(*candidate.fade);
+    candidate.fade.reset();
+    node = fade.rig.amp;
+    pedal_nodes = std::move(fade.rig.pedals);
+    pedal_order = std::move(fade.rig.order);
+    std::erase_if(candidate.timing_attempts, [&](const auto &entry) {
+      return entry.first != "amp" && !pedal_nodes.contains(entry.first);
+    });
+    active_configuration = std::move(fade.desired);
+    active_generation = fade.generation;
+    tempo = tempo_settings(active_configuration.value("tempo", Json::object()));
+    module_statuses_stale = true;
+    candidate.phase =
+        candidate.desired.is_null() ? Candidate::Phase::idle : Candidate::Phase::loading;
+    connect_midi();
+    return true;
+  }
+
   void advance_candidate() {
-    if (candidate.retiring) {
-      if (!loader.retire(candidate.retiring)) {
+    if (!retire_graphs()) {
+      return;
+    }
+    if (candidate.crossfading()) {
+      session.poll();
+      if (!conclude_fade() || !retire_graphs()) {
         return;
       }
     }
@@ -854,6 +1000,12 @@ struct AppAudio {
       rig = *candidate.loaded->rig;
     }
     auto staged = session.stage_graph(std::move(ready->graph));
+    // Resetting the beat needs a quiescent stream, so a candidate that asks for it takes the
+    // stop, swap and start path below, as does a candidate for a stream not yet running.
+    if (session.state() == SessionState::running && !candidate.reset_beat &&
+        begin_fade(staged, ready->generation, rig)) {
+      return;
+    }
     const bool was_running = session.state() == SessionState::running;
     const auto previous_beat = session.beat_position();
     const auto previous_tempo = tempo;
@@ -936,6 +1088,11 @@ struct AppAudio {
     if (was_running && same_stream(active_configuration, j) && swap(j, !preserve_beat)) {
       return;
     }
+    // An open stream still waiting for its first rig takes the new one in place of it.
+    if (preserve_beat && session.state() == SessionState::prepared && candidate.loading() &&
+        same_stream(configuration, j) && swap(j)) {
+      return;
+    }
     auto previous = active_configuration;
     close();
     const double checkpoint = was_running ? session.beat_position() : 0;
@@ -1003,6 +1160,9 @@ struct AppAudio {
       midi_source = 0;
     }
     auto status = session.poll();
+    if (candidate.crossfading() && conclude_fade()) {
+      retire_graphs();
+    }
     if (status.state == SessionState::running) {
       midi.refresh_generation();
     } else {
@@ -1038,12 +1198,23 @@ struct AppAudio {
     const auto loader_state = loader.snapshot();
     static constexpr const char *states[] = {"idle",  "queued", "preparing", "waiting",
                                              "ready", "failed", "cancelled", "stopped"};
-    result["candidate"] = {
-        {"generation", loader_state.generation},
-        {"state", candidate.failed() ? "failed" : states[static_cast<size_t>(loader_state.state)]},
-        {"error", candidate.failed() ? candidate.error : loader_state.error},
-        {"activeGeneration", active_generation}};
-    if (candidate.loading()) {
+    std::string_view candidate_state =
+        candidate.failed() ? "failed" : states[static_cast<size_t>(loader_state.state)];
+    // The app polls quickly and shows preparation while the state is queued, preparing or
+    // waiting, which a fade still in flight must count as.
+    if (candidate.crossfading() && candidate_state != "queued" && candidate_state != "preparing") {
+      candidate_state = "waiting";
+    }
+    result["candidate"] = {{"generation", loader_state.generation},
+                           {"state", candidate_state},
+                           {"error", candidate.failed() ? candidate.error : loader_state.error},
+                           {"activeGeneration", active_generation}};
+    if (candidate.crossfading()) {
+      result["candidate"]["crossfade"] = {{"generation", candidate.fade->generation},
+                                          {"frames", status.transition.transition_frames},
+                                          {"fadedFrames", status.transition.faded_frames}};
+    }
+    if (candidate.loaded) {
       Json modules = Json::array();
       std::optional<Rig> rig;
       {
@@ -1072,6 +1243,9 @@ struct AppAudio {
       result["candidate"]["modules"] = std::move(modules);
     }
     result["reamp"] = reamp_status();
+    if (tuner != Tuner::off) {
+      result["tuner"] = {{"frequency", tuner_frequency(status.state)}};
+    }
     if (status.state == SessionState::running || status.state == SessionState::prepared) {
       const auto &info = session.stream_info();
       result["sampleRate"] = info.sample_rate;
@@ -1195,7 +1369,7 @@ struct AppAudio {
           log_line({VS_LOG_INFO, "audio",
                     "module at node " + std::to_string(notice.node) + " reports new timing"});
         }
-        if (!candidate.loading() && configuration == active_configuration &&
+        if (!candidate.pending() && configuration == active_configuration &&
             session.state() == SessionState::running) {
           const auto slot = slot_of(notice.node);
           const auto fingerprint = timing_fingerprint();
@@ -1208,7 +1382,7 @@ struct AppAudio {
       }
     }
     const auto now = std::chrono::steady_clock::now();
-    if (!candidate.timing_pending.empty() && !candidate.loading() &&
+    if (!candidate.timing_pending.empty() && !candidate.pending() &&
         configuration == active_configuration &&
         (!candidate.last_timing_preparation ||
          now - *candidate.last_timing_preparation >= std::chrono::seconds(1))) {
@@ -1437,209 +1611,321 @@ struct AppAudio {
     active_configuration = configuration;
   }
 
-  Json request(const Json &j) {
-    const auto op = j.at("op").get<std::string>();
-    if (op == "devices") {
-      return devices();
+  // Bridge request handlers: each parses its own request fields and returns the reply value.
+
+  Json devices_request(const Json &) { return devices(); }
+
+  Json midi_devices_request(const Json &) {
+    Json result = Json::array();
+    for (const auto &source : MidiInput::sources()) {
+      result.push_back({{"id", source.id}, {"name", source.name}});
     }
-    if (op == "midiDevices") {
-      Json result = Json::array();
-      for (const auto &source : MidiInput::sources()) {
-        result.push_back({{"id", source.id}, {"name", source.name}});
-      }
-      return result;
+    return result;
+  }
+
+  Json midi_panic_request(const Json &) {
+    session.midi_input().panic();
+    return nullptr;
+  }
+
+  Json midi_request(const Json &j) {
+    const auto source = j.at("source").get<int32_t>();
+    const auto channel = j.at("channel").get<uint32_t>();
+    const auto slot = j.at("slot").get<std::string>();
+    if (channel > 16) {
+      throw std::invalid_argument("Invalid MIDI channel");
     }
-    if (op == "midiPanic") {
-      session.midi_input().panic();
-      return nullptr;
+    if (source && !MidiInput::source_available(source)) {
+      throw std::invalid_argument("MIDI source is unavailable");
     }
-    if (op == "midi") {
-      const auto source = j.at("source").get<int32_t>();
-      const auto channel = j.at("channel").get<uint32_t>();
-      const auto slot = j.at("slot").get<std::string>();
-      if (channel > 16) {
-        throw std::invalid_argument("Invalid MIDI channel");
-      }
-      if (source && !MidiInput::source_available(source)) {
-        throw std::invalid_argument("MIDI source is unavailable");
-      }
-      const auto previous_source = midi_source;
-      const auto previous_channel = midi_channel;
-      const auto previous_slot = midi_slot;
-      midi_source = source;
-      midi_channel = channel;
-      midi_slot = slot;
-      try {
-        connect_midi();
-      } catch (...) {
-        midi_source = previous_source;
-        midi_channel = previous_channel;
-        midi_slot = previous_slot;
-        connect_midi();
-        throw;
-      }
-      return nullptr;
+    const auto previous_source = midi_source;
+    const auto previous_channel = midi_channel;
+    const auto previous_slot = midi_slot;
+    midi_source = source;
+    midi_channel = channel;
+    midi_slot = slot;
+    try {
+      connect_midi();
+    } catch (...) {
+      midi_source = previous_source;
+      midi_channel = previous_channel;
+      midi_slot = previous_slot;
+      connect_midi();
+      throw;
     }
-    if (op == "start") {
-      reconfigure(j.at("configuration"), false);
-      return status();
-    }
-    if (op == "stop") {
-      close();
-      return status();
-    }
-    if (op == "status") {
-      return status();
-    }
-    if (op == "record") {
-      return record(j);
-    }
-    if (op == "cancelCandidate") {
-      loader.cancel();
-      candidate.desired = nullptr;
-      candidate.loaded.reset();
-      candidate.timing_pending.clear();
+    return nullptr;
+  }
+
+  Json start_request(const Json &j) {
+    reconfigure(j.at("configuration"), false);
+    return status();
+  }
+
+  Json stop_request(const Json &) {
+    close();
+    return status();
+  }
+
+  Json status_request(const Json &) { return status(); }
+
+  Json cancel_candidate_request(const Json &j) {
+    loader.cancel();
+    candidate.desired = nullptr;
+    candidate.loaded.reset();
+    candidate.timing_pending.clear();
+    if (candidate.crossfading()) {
+      // A fade already in flight cannot be withdrawn: it completes and its rig becomes active.
+      // Only a configuration waiting behind it is cancelled.
       if (j.value("discard", false)) {
-        candidate.phase = Candidate::Phase::idle;
-        candidate.error.clear();
-        configuration = active_configuration;
-      } else {
-        candidate.phase = Candidate::Phase::failed;
-        candidate.error = "Candidate cancelled; previous audio remains active";
+        configuration = candidate.fade->desired;
       }
       return status();
     }
-    if (op == "tempo" || op == "tap") {
-      auto next = op == "tempo" ? tempo_settings(j.at("tempo")) : tempo;
-      if (op == "tap") {
-        const double now =
-            std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
-                .count();
-        if (auto bpm = tap.push(now)) {
-          next.bpm = *bpm;
-        }
-      }
-      tempo = next;
-      configuration["tempo"] = tempo_json(tempo);
-      active_configuration["tempo"] = tempo_json(tempo);
-      if (candidate.loading()) {
-        candidate.desired["tempo"] = tempo_json(tempo);
-      }
-      if (session.state() == SessionState::running) {
-        pending_tempo = tempo;
-      }
-      return tempo_json(tempo);
+    if (j.value("discard", false)) {
+      candidate.phase = Candidate::Phase::idle;
+      candidate.error.clear();
+      configuration = active_configuration;
+    } else {
+      candidate.phase = Candidate::Phase::failed;
+      candidate.error = "Candidate cancelled; previous audio remains active";
     }
-    if (op == "rig") {
-      if (session.state() != SessionState::running && !candidate.loading()) {
-        return nullptr;
-      }
-      auto next = configuration;
-      next["amp"] = j.at("amp");
-      next["eq"] = j.value("eq", Json::array());
-      next["cabinet"] = j.at("cabinet");
-      reconfigure(next);
-      return status();
+    return status();
+  }
+
+  Json apply_tempo(const TempoSettings &next) {
+    tempo = next;
+    configuration["tempo"] = tempo_json(tempo);
+    active_configuration["tempo"] = tempo_json(tempo);
+    if (!candidate.desired.is_null()) {
+      candidate.desired["tempo"] = tempo_json(tempo);
     }
-    if (op == "parameter") {
-      const auto slot = j.value("slot", std::string{});
-      if ((candidate.loading() || configuration != active_configuration) &&
-          (session.state() == SessionState::prepared || session.state() == SessionState::running)) {
-        apply_parameter_to_candidate(j, slot);
-        return nullptr;
-      }
-      const auto target = slot.empty()                 ? node
-                          : pedal_nodes.contains(slot) ? pedal_nodes.at(slot).node
-                                                       : invalid_node_id;
-      if (session.state() != SessionState::running || (slot.empty() && target == invalid_node_id) ||
-          (!slot.empty() && !pedal_nodes.contains(slot))) {
-        throw std::runtime_error("No matching live module is running");
-      }
-      const auto id = j.at("id").get<uint32_t>();
-      const auto value = j.at("value").get<float>();
-      if (!slot.empty()) {
-        const auto &parameters = pedal_nodes.at(slot).parameters;
-        auto descriptor = std::find_if(parameters.begin(), parameters.end(),
-                                       [&](const auto &p) { return p.id == id; });
-        if (descriptor == parameters.end() || !std::isfinite(value) ||
-            value < descriptor->minimum || value > descriptor->maximum) {
-          throw std::invalid_argument("Invalid pedal parameter");
-        }
-        // Changes the graph rather than the playing module: a bypass that removes the module, or
-        // a routing selector value that resolves to another route. The new value and the new
-        // graph are prepared together as a candidate; the playing graph receives no event.
-        const auto &pedal = pedal_nodes.at(slot);
-        if ((pedal.bypass == PedalNode::Bypass::parameter_removes &&
-             id == pedal.bypass_parameter) ||
-            (pedal.selector && id == *pedal.selector &&
-             route_index(value, pedal.route_count) != pedal.route)) {
-          apply_graph_changing_parameter(slot, id, value);
-          return nullptr;
-        }
-      }
-      apply_live_parameter(slot, target, id, value);
+    if (candidate.fade) {
+      candidate.fade->desired["tempo"] = tempo_json(tempo);
+    }
+    if (session.state() == SessionState::running) {
+      pending_tempo = tempo;
+    }
+    return tempo_json(tempo);
+  }
+
+  Json tempo_request(const Json &j) { return apply_tempo(tempo_settings(j.at("tempo"))); }
+
+  void apply_tuner() {
+    session.set_tuner_tap(tuner == Tuner::off ? TunerTap::off : TunerTap::on);
+    session.set_output_mute(tuner == Tuner::muting ? OutputMute::muted : OutputMute::audible);
+  }
+
+  // Feeds the analysis the newest tapped input; null without running audio or a reading.
+  Json tuner_frequency(SessionState state) {
+    if (state != SessionState::running) {
       return nullptr;
     }
-    if (op == "preFX" || op == "postFX" || op == "specialFX") {
-      if (session.state() != SessionState::running && !candidate.loading()) {
-        return nullptr;
-      }
-      auto next = configuration;
-      next[op] = j.at("modules");
-      reconfigure(next);
-      return status();
-    }
-    if (op == "preset") {
-      // Replaces every module section and the global controls in one reconfiguration, so a
-      // rejected preset leaves the previous graph and settings in place.
-      const auto settings = core_settings(j.at("globals"));
-      if (session.state() != SessionState::running && !candidate.loading()) {
-        return nullptr;
-      }
-      auto next = configuration;
-      for (const char *section : {"amp", "cabinet", "eq", "preFX", "postFX", "specialFX"}) {
-        next[section] = j.at(section);
-      }
-      next["globals"] = j.at("globals");
-      reconfigure(next);
-      if (candidate.loading()) {
-        return status();
-      }
-      try {
-        session.set_core_io_settings(settings);
-        pending_core.reset();
-      } catch (const std::logic_error &) {
-        pending_core = settings;
-      }
-      return status();
-    }
-    if (op == "renderGraph") {
-      return render_graph(j);
-    }
-    if (op == "reamp") {
-      return reamp_request(j);
-    }
-    if (op == "globals") {
-      auto settings = core_settings(j.at("globals"));
-      if (session.state() != SessionState::running && !candidate.loading()) {
-        return nullptr;
-      }
-      auto next = configuration;
-      next["globals"] = j.at("globals");
-      if (candidate.loading()) {
-        reconfigure(next);
-        return nullptr;
-      }
-      if (settings.transpose_semitones != 0 && session.stream_info().core_io_latency_frames == 0) {
-        reconfigure(next);
-      } else {
-        pending_core = settings;
-        configuration = next;
-        active_configuration = next;
-      }
+    const auto read = session.read_tuner_input({tuner_input[0], tuner_input[1]});
+    if (read.channels == 0) {
       return nullptr;
     }
-    throw std::invalid_argument("Unknown audio operation");
+    const std::pair format{read.sample_rate, read.channels};
+    if (format != tuner_format) {
+      tuner_analysis.prepare(read.sample_rate, read.channels);
+      tuner_format = format;
+    } else if (read.discontinuity) {
+      tuner_analysis.reset();
+    }
+    for (uint32_t channel = 0; channel < read.channels; ++channel) {
+      tuner_analysis.push(channel,
+                          std::span<const float>(tuner_input[channel].data(), read.frames));
+    }
+    if (const auto frequency = tuner_analysis.frequency()) {
+      return *frequency;
+    }
+    return nullptr;
+  }
+
+  Json tuner_request(const Json &j) {
+    const bool enabled = j.at("enabled").get<bool>();
+    const bool muted = j.at("muted").get<bool>();
+    const Tuner next = !enabled ? Tuner::off : muted ? Tuner::muting : Tuner::listening;
+    if (next == Tuner::off) {
+      tuner_analysis.reset();
+    }
+    tuner = next;
+    apply_tuner();
+    return {{"enabled", tuner != Tuner::off}, {"muted", tuner == Tuner::muting}};
+  }
+
+  Json tap_request(const Json &) {
+    auto next = tempo;
+    const double now =
+        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (auto bpm = tap.push(now)) {
+      next.bpm = *bpm;
+    }
+    return apply_tempo(next);
+  }
+
+  Json rig_request(const Json &j) {
+    if (session.state() != SessionState::running && !candidate.pending()) {
+      return nullptr;
+    }
+    auto next = configuration;
+    next["amp"] = j.at("amp");
+    next["eq"] = j.value("eq", Json::array());
+    next["cabinet"] = j.at("cabinet");
+    reconfigure(next);
+    return status();
+  }
+
+  Json parameter_request(const Json &j) {
+    const auto slot = j.value("slot", std::string{});
+    if ((candidate.pending() || configuration != active_configuration) &&
+        (session.state() == SessionState::prepared || session.state() == SessionState::running)) {
+      apply_parameter_to_candidate(j, slot);
+      return nullptr;
+    }
+    const auto target = slot.empty()                 ? node
+                        : pedal_nodes.contains(slot) ? pedal_nodes.at(slot).node
+                                                     : invalid_node_id;
+    if (session.state() != SessionState::running || (slot.empty() && target == invalid_node_id) ||
+        (!slot.empty() && !pedal_nodes.contains(slot))) {
+      throw std::runtime_error("No matching live module is running");
+    }
+    const auto id = j.at("id").get<uint32_t>();
+    const auto value = j.at("value").get<float>();
+    if (!slot.empty()) {
+      const auto &parameters = pedal_nodes.at(slot).parameters;
+      auto descriptor = std::find_if(parameters.begin(), parameters.end(),
+                                     [&](const auto &p) { return p.id == id; });
+      if (descriptor == parameters.end() || !std::isfinite(value) || value < descriptor->minimum ||
+          value > descriptor->maximum) {
+        throw std::invalid_argument("Invalid pedal parameter");
+      }
+      // Changes the graph rather than the playing module: a bypass that removes the module, or
+      // a routing selector value that resolves to another route. The new value and the new
+      // graph are prepared together as a candidate; the playing graph receives no event.
+      const auto &pedal = pedal_nodes.at(slot);
+      if ((pedal.bypass == PedalNode::Bypass::parameter_removes && id == pedal.bypass_parameter) ||
+          (pedal.selector && id == *pedal.selector &&
+           route_index(value, pedal.route_count) != pedal.route)) {
+        apply_graph_changing_parameter(slot, id, value);
+        return nullptr;
+      }
+    }
+    apply_live_parameter(slot, target, id, value);
+    return nullptr;
+  }
+
+  Json replace_section(const Json &j, const char *section) {
+    if (session.state() != SessionState::running && !candidate.pending()) {
+      return nullptr;
+    }
+    auto next = configuration;
+    next[section] = j.at("modules");
+    reconfigure(next);
+    return status();
+  }
+
+  Json pre_fx_request(const Json &j) { return replace_section(j, "preFX"); }
+
+  Json post_fx_request(const Json &j) { return replace_section(j, "postFX"); }
+
+  Json special_fx_request(const Json &j) { return replace_section(j, "specialFX"); }
+
+  Json preset_request(const Json &j) {
+    // Replaces every module section and the global controls in one reconfiguration, so a
+    // rejected preset leaves the previous graph and settings in place.
+    const auto settings = core_settings(j.at("globals"));
+    if (session.state() != SessionState::running && !candidate.pending()) {
+      return nullptr;
+    }
+    auto next = configuration;
+    for (const char *section : {"amp", "cabinet", "eq", "preFX", "postFX", "specialFX"}) {
+      next[section] = j.at(section);
+    }
+    next["globals"] = j.at("globals");
+    reconfigure(next);
+    if (candidate.pending()) {
+      return status();
+    }
+    try {
+      session.set_core_io_settings(settings);
+      pending_core.reset();
+    } catch (const std::logic_error &) {
+      pending_core = settings;
+    }
+    return status();
+  }
+
+  Json globals_request(const Json &j) {
+    auto settings = core_settings(j.at("globals"));
+    if (session.state() != SessionState::running && !candidate.pending()) {
+      return nullptr;
+    }
+    auto next = configuration;
+    next["globals"] = j.at("globals");
+    if (candidate.pending()) {
+      reconfigure(next);
+      return nullptr;
+    }
+    if (settings.transpose_semitones != 0 && session.stream_info().core_io_latency_frames == 0) {
+      reconfigure(next);
+    } else {
+      pending_core = settings;
+      configuration = next;
+      active_configuration = next;
+    }
+    return nullptr;
+  }
+
+  Json request(const Json &j) {
+    using Handler = Json (AppAudio::*)(const Json &);
+    struct Operation {
+      std::string_view name;
+      Handler handler;
+      // The fields a request may carry beside its op; unused entries are empty.
+      std::array<std::string_view, 8> fields;
+    };
+    static constexpr std::array<Operation, 21> operations{{
+        {"devices", &AppAudio::devices_request, {}},
+        {"midiDevices", &AppAudio::midi_devices_request, {}},
+        {"midiPanic", &AppAudio::midi_panic_request, {}},
+        {"midi", &AppAudio::midi_request, {"source", "channel", "slot"}},
+        {"start", &AppAudio::start_request, {"configuration"}},
+        {"stop", &AppAudio::stop_request, {}},
+        {"status", &AppAudio::status_request, {}},
+        {"record", &AppAudio::record, {"action", "path", "processedPath"}},
+        {"cancelCandidate", &AppAudio::cancel_candidate_request, {"discard"}},
+        {"tempo", &AppAudio::tempo_request, {"tempo"}},
+        {"tap", &AppAudio::tap_request, {}},
+        {"tuner", &AppAudio::tuner_request, {"enabled", "muted"}},
+        {"rig", &AppAudio::rig_request, {"amp", "eq", "cabinet"}},
+        {"parameter", &AppAudio::parameter_request, {"slot", "id", "value"}},
+        {"preFX", &AppAudio::pre_fx_request, {"modules"}},
+        {"postFX", &AppAudio::post_fx_request, {"modules"}},
+        {"specialFX", &AppAudio::special_fx_request, {"modules"}},
+        {"preset",
+         &AppAudio::preset_request,
+         {"globals", "amp", "cabinet", "eq", "preFX", "postFX", "specialFX"}},
+        {"renderGraph",
+         &AppAudio::render_graph,
+         {"configuration", "input", "bpm", "sampleRate", "blockSize"}},
+        {"reamp",
+         &AppAudio::reamp_request,
+         {"action", "configuration", "input", "output", "bpm", "beat", "blockSize"}},
+        {"globals", &AppAudio::globals_request, {"globals"}},
+    }};
+    const auto op = j.at("op").get<std::string>();
+    const auto operation = std::find_if(operations.begin(), operations.end(),
+                                        [&](const auto &entry) { return entry.name == op; });
+    if (operation == operations.end()) {
+      throw std::invalid_argument("Unknown audio operation");
+    }
+    for (const auto &field : j.items()) {
+      if (field.key() != "op" && std::find(operation->fields.begin(), operation->fields.end(),
+                                           field.key()) == operation->fields.end()) {
+        throw std::invalid_argument("Audio operation " + op + " has unknown field " + field.key());
+      }
+    }
+    return (this->*operation->handler)(j);
   }
 };
 

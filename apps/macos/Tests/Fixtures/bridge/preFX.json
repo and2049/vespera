@@ -1,0 +1,36 @@
+{
+  "modules": [
+    {
+      "binary": "/Library/Audio/Plug-Ins/vespera/Pre FX/drive.vespera/drive.so",
+      "module": "org.example.drive",
+      "parameters": [
+        {
+          "id": 1,
+          "value": 1
+        },
+        {
+          "id": 2,
+          "value": 0.5
+        }
+      ],
+      "resources": "/Library/Audio/Plug-Ins/vespera/Pre FX/drive.vespera",
+      "slot": "pre-fx.0",
+      "version": "1.0.0"
+    },
+    {
+      "binary": "/Library/Audio/Plug-Ins/vespera/Pre FX/fuzz.vespera/fuzz.so",
+      "bypassed": true,
+      "module": "org.example.fuzz",
+      "parameters": [
+        {
+          "id": 1,
+          "value": 0
+        }
+      ],
+      "resources": "/Library/Audio/Plug-Ins/vespera/Pre FX/fuzz.vespera",
+      "slot": "a1b2c3d4-0000-4000-8000-000000000001",
+      "version": "1.0.0"
+    }
+  ],
+  "op": "preFX"
+}

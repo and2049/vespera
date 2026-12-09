@@ -1,0 +1,13 @@
+{
+  "globals": {
+    "doublerEnabled": true,
+    "doublerTime": 12.5,
+    "gateEnabled": true,
+    "gateThreshold": -60,
+    "inputGain": 3,
+    "outputGain": -1.5,
+    "stereoInput": false,
+    "transpose": 0
+  },
+  "op": "globals"
+}

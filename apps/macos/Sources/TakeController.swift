@@ -187,23 +187,22 @@ final class TakeController: ObservableObject {
   private let now: () -> Date
   private let defaults: UserDefaults
   private let prompts: Prompts
-  private let request: ([String: Any]) throws -> Data
+  private let bridge: () throws -> any BridgeSender
   private let isAudioRunning: () -> Bool
   /// The rig configuration, globals included, that live audio would start with now.
-  private let configuration: () throws -> [String: Any]
+  private let configuration: () throws -> RigConfiguration
   private let bpm: () -> Double
   private let blockSize: () -> Int
   private let report: (Error) -> Void
   /// Information for the user that needs no action.
   private let notify: (String) -> Void
   private let files = FileManager.default
-  private static let decoder = JSONDecoder()
 
   init(
     directory: URL, defaults: UserDefaults, prompts: Prompts,
-    request: @escaping ([String: Any]) throws -> Data,
+    bridge: @escaping () throws -> any BridgeSender,
     isAudioRunning: @escaping () -> Bool,
-    configuration: @escaping () throws -> [String: Any],
+    configuration: @escaping () throws -> RigConfiguration,
     bpm: @escaping () -> Double,
     blockSize: @escaping () -> Int,
     report: @escaping (Error) -> Void,
@@ -215,7 +214,7 @@ final class TakeController: ObservableObject {
     recordsProcessed = defaults.bool(forKey: Self.recordsProcessedKey)
     self.defaults = defaults
     self.prompts = prompts
-    self.request = request
+    self.bridge = bridge
     self.isAudioRunning = isAudioRunning
     self.configuration = configuration
     self.bpm = bpm
@@ -351,12 +350,9 @@ final class TakeController: ObservableObject {
       let url = nextTakeURL()
       try files.createDirectory(
         at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-      var start: [String: Any] = [
-        "op": BridgeOp.record.rawValue, "action": "start", "path": url.path,
-      ]
       let processed = recordsProcessed ? Self.processedURL(for: url) : nil
-      if let processed { start["processedPath"] = processed.path }
-      let reply = try request(start)
+      let reply = try bridge().send(
+        RecordStartRequest(path: url.path, processedPath: processed?.path))
       recording = .recording(Take(path: url.path, processedPath: processed?.path))
       applyRecording(reply: reply)
     } catch { report(error) }
@@ -365,15 +361,15 @@ final class TakeController: ObservableObject {
   func stopRecording() {
     guard case .recording(let take) = recording else { return }
     do {
-      let reply = try request(["op": BridgeOp.record.rawValue, "action": "stop"])
+      let reply = try bridge().send(RecordStopRequest())
       recording = .finalizing(take)
       applyRecording(reply: reply)
     } catch { report(error) }
   }
 
   /// Record requests reply with the whole audio status.
-  private func applyRecording(reply: Data) {
-    guard let status = try? Self.decoder.decode(AudioStatus.self, from: reply) else { return }
+  private func applyRecording(reply: OptionalReply<AudioStatus>) {
+    guard let status = reply.value else { return }
     apply(recording: status.recording)
   }
 
@@ -530,12 +526,10 @@ final class TakeController: ObservableObject {
       let sidecar = Self.sidecar(source)
       // A beat belongs to the tempo it was counted at.
       let beat: Double = sidecar.bpm == nil ? 0 : sidecar.beat ?? 0
-      let reply = try request([
-        "op": BridgeOp.reamp.rawValue, "action": "start", "input": source.path,
-        "output": job.output.path, "configuration": try configuration(),
-        "bpm": sidecar.bpm ?? bpm(), "beat": beat,
-        "blockSize": sidecar.blockSize ?? blockSize(),
-      ])
+      let start = ReampStartRequest(
+        input: source.path, output: job.output.path, configuration: try configuration(),
+        bpm: sidecar.bpm ?? bpm(), beat: beat, blockSize: sidecar.blockSize ?? blockSize())
+      let reply = try bridge().send(start)
       reamp = .rendering(job, progress: 0)
       applyReamp(reply: reply)
     } catch {
@@ -548,15 +542,15 @@ final class TakeController: ObservableObject {
   func cancelReamp() {
     guard case .rendering(let job, _) = reamp else { return }
     do {
-      let reply = try request(["op": BridgeOp.reamp.rawValue, "action": "cancel"])
+      let reply = try bridge().send(ReampCancelRequest())
       reamp = .cancelling(job)
       applyReamp(reply: reply)
     } catch { report(error) }
   }
 
   /// Reamp requests reply with the reamp status alone.
-  private func applyReamp(reply: Data) {
-    guard let status = try? Self.decoder.decode(ReampStatus.self, from: reply) else { return }
+  private func applyReamp(reply: OptionalReply<ReampStatus>) {
+    guard let status = reply.value else { return }
     apply(reamp: status)
   }
 

@@ -55,12 +55,12 @@ void special_fx(const vs_app_audio_api *api, const SpecialFixtures &fixtures) {
   check(send({{"op", "start"}, {"configuration", config}}).at("ok"));
   std::array<float, 128> input{}, left{}, right{};
   input.fill(0.1f);
-  // A continuous timeline: a repeated position is a discontinuity that drops scheduled events.
-  uint64_t position = 0;
+  // A continuous timeline, including the blocks rendered while a rig fades in: a repeated
+  // position is a discontinuity that drops scheduled events.
   auto output = [&](std::source_location location = std::source_location::current()) {
-    check(fake_ae::invoke(input.data(), left.data(), right.data(), 128, position) == AE_PROCESS_OK,
+    check(fake_ae::invoke(input.data(), left.data(), right.data(), 128,
+                          fake_ae::control().next_frame_position) == AE_PROCESS_OK,
           location);
-    position += 128;
     return left[127];
   };
   auto near = [](float actual, float value) { return std::abs(actual - value) < 1e-5f; };
@@ -184,9 +184,9 @@ void special_fx(const vs_app_audio_api *api, const SpecialFixtures &fixtures) {
   check(!parameter("specialFX", 2, 1).at("ok").get<bool>());
   check(parameter("specialFX.test.special.b", 2, specials[1].gain).at("ok"));
   // Pedal fixtures declare parameter 1 as their bypass and do not share an engine, so switching
-  // one off rebuilds without it.
+  // one off rebuilds without it, fading the new graph in while the stream keeps running.
   check(parameter("specialFX.test.special.a", 1, 0).at("ok"));
-  check(control.stop_calls == stops + 1);
+  check(control.stop_calls == stops);
   check(near(smoothed(), chain.expected(0.1f, 31, {{4, specials[1]}, {5, specials[2]}})));
   check(parameter("specialFX.test.special.a", 2, 2).at("ok"));
   check(near(smoothed(), chain.expected(0.1f, 31, {{4, specials[1]}, {5, specials[2]}})));
@@ -208,7 +208,11 @@ void special_fx(const vs_app_audio_api *api, const SpecialFixtures &fixtures) {
             .at("ok"));
   test_support::eventually(
       [&] {
-        const auto candidate = send({{"op", "status"}}).at("value").at("candidate");
+        const auto value = send({{"op", "status"}}).at("value");
+        if (render_crossfade_block(value)) {
+          return false;
+        }
+        const auto &candidate = value.at("candidate");
         check(candidate.at("state") != "failed");
         return candidate.at("state") == "ready" &&
                candidate.at("generation") == candidate.at("activeGeneration");
@@ -220,9 +224,13 @@ void special_fx(const vs_app_audio_api *api, const SpecialFixtures &fixtures) {
   check(near(smoothed(), moved_output(.06f)));
   moved[1]["parameters"][2]["value"] = .06f;
 
-  // A rejected section change leaves the previous graph and its parameters.
+  // A restart on the same stream resets the beat, so it stops, swaps and starts the stream; one
+  // whose start fails leaves the previous graph and its parameters.
+  auto restart = chain.preset(31, spread);
+  restart.erase("op");
+  restart["audio"] = config["audio"];
   fake_ae::control().start_failures = 1;
-  auto failed = send({{"op", "specialFX"}, {"modules", spread}});
+  auto failed = send({{"op", "start"}, {"configuration", restart}});
   check(!failed.at("ok").get<bool>());
   check(failed.at("error").get<std::string>().find("restored") == std::string::npos);
   check(near(smoothed(), moved_output(.06f)));
@@ -678,6 +686,11 @@ int main(int argc, char **argv) {
     check(send({{"op", "status"}}).at("value").at("state") == "stopped");
     check(!send({{"op", "parameter"}, {"id", 1}, {"value", 1.0}}).at("ok").get<bool>());
     check(!Json::parse(api->request(instance, "bad json")).at("ok").get<bool>());
+    for (const char *op : {"unknown", "Status", ""}) {
+      check(send({{"op", op}}) == Json({{"ok", false}, {"error", "Unknown audio operation"}}));
+    }
+    check(!send(Json::object()).at("ok").get<bool>());
+    check(!send({{"op", 1}}).at("ok").get<bool>());
     config["preFX"] = Json::array();
     config["postFX"] = Json::array();
     config["globals"] = Json::object();
@@ -690,11 +703,19 @@ int main(int argc, char **argv) {
     double checkpoint = beat();
     check(std::abs(checkpoint - 128 * 90.0 / (60 * 48000)) < 1e-12);
     check(send({{"op", "tempo"}, {"tempo", {{"bpm", 180}}}}).at("ok"));
+    check(send({{"op", "tap"}}).at("value") ==
+          Json({{"bpm", 180.0}, {"enabled", false}, {"level", -18.0f}}));
     beat();
     check(std::abs(output() - (0.18 + (checkpoint + 127 * 180.0 / (60 * 48000)) / 100)) < 1e-7);
     checkpoint = beat();
+    const auto rendered = control.invoked_frames;
     check(send({{"op", "preFX"}, {"modules", Json::array()}}).at("ok"));
-    check(beat() == checkpoint);
+    // The new rig fades in while the stream keeps running, so the beat continues through the
+    // blocks rendered during the fade instead of restarting.
+    check(control.invoked_frames > rendered);
+    check(std::abs(beat() - (checkpoint + static_cast<double>(control.invoked_frames - rendered) *
+                                              180.0 / (60 * 48000))) < 1e-12);
+    checkpoint = beat();
     invalid = config;
     invalid["amp"]["binary"] = "/missing/tempo.so";
     check(!send({{"op", "start"}, {"configuration", invalid}}).at("ok").get<bool>());
@@ -749,12 +770,12 @@ int main(int argc, char **argv) {
               .at("ok"));
     position = 0;
     check(std::abs(continuous() - .4f) < 1e-6f);
-    check(control.open_calls == opens && control.stop_calls == stops + 1);
+    check(control.open_calls == opens && control.stop_calls == stops);
     check(latency() == grouped_latency + 7);
     auto missing = config["preFX"];
     missing[1]["binary"] = "/missing/shared.so";
     check(!send({{"op", "preFX"}, {"modules", missing}}).at("ok").get<bool>());
-    check(control.open_calls == opens && control.stop_calls == stops + 1);
+    check(control.open_calls == opens && control.stop_calls == stops);
     check(std::abs(continuous() - .4f) < 1e-6f);
     check(send({{"op", "preFX"}, {"modules", config["preFX"]}}).at("ok"));
     position = 0;
@@ -762,8 +783,11 @@ int main(int argc, char **argv) {
     check(latency() == grouped_latency);
     const auto reversed = Json::array(
         {shared_pedal("shared-b", argv[5], 1, .1f), shared_pedal("shared-a", argv[4], 2, 0)});
+    // A restart on the same stream resets the beat, so it stops, swaps and starts the stream.
+    auto restart = config;
+    restart["preFX"] = reversed;
     fake_ae::control().start_failures = 1;
-    auto failed = send({{"op", "preFX"}, {"modules", reversed}});
+    auto failed = send({{"op", "start"}, {"configuration", restart}});
     check(!failed.at("ok").get<bool>());
     check(failed.at("error").get<std::string>().find("restored") == std::string::npos);
     position = 0;
@@ -773,7 +797,7 @@ int main(int argc, char **argv) {
     check(std::abs(continuous() - .2f) < 1e-6f);
     check(parameter("shared-a", 1, 1).at("ok"));
     fake_ae::control().start_failures = 2;
-    failed = send({{"op", "preFX"}, {"modules", reversed}});
+    failed = send({{"op", "start"}, {"configuration", restart}});
     check(!failed.at("ok").get<bool>());
     check(failed.at("error").get<std::string>().find("could not be restored") != std::string::npos);
     check(send({{"op", "status"}}).at("value").at("state") == "prepared");

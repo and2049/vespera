@@ -140,6 +140,113 @@ void raise_peak(std::atomic<float> &peak, float value) noexcept {
   }
 }
 
+// Wait-free single-producer, single-consumer ring of planar frames for the tuner tap. Indices
+// count frames since allocate() and never wrap in practice. A block that does not fit is dropped
+// whole. `break_` holds the write index at which the latest discontinuity begins, published
+// before the frames that follow it, so the reader can start after it.
+class TunerRing {
+public:
+  // Requires that neither side is running.
+  void allocate(uint32_t channels, uint64_t capacity) {
+    std::vector<float> samples(static_cast<size_t>(channels) * capacity, 0.0f);
+    samples_.swap(samples);
+    channels_ = channels;
+    capacity_ = capacity;
+    write_.store(0, std::memory_order_relaxed);
+    break_.store(0, std::memory_order_relaxed);
+    read_.store(0, std::memory_order_relaxed);
+    seen_break_ = 0;
+    reader_restarts_ = true;
+  }
+
+  void push(const float *const *inputs, uint32_t frames, bool discontinuity) noexcept {
+    const uint64_t write = write_.load(std::memory_order_relaxed);
+    const uint64_t read = read_.load(std::memory_order_acquire);
+    if (discontinuity || capacity_ - (write - read) < frames) {
+      break_.store(write, std::memory_order_release);
+    }
+    if (capacity_ - (write - read) < frames) {
+      return;
+    }
+    const uint64_t offset = write % capacity_;
+    const uint64_t first = std::min<uint64_t>(frames, capacity_ - offset);
+    for (uint32_t channel = 0; channel < channels_; ++channel) {
+      float *ring = samples_.data() + channel * capacity_;
+      std::copy_n(inputs[channel], first, ring + offset);
+      std::copy_n(inputs[channel] + first, frames - first, ring);
+    }
+    write_.store(write + frames, std::memory_order_release);
+  }
+
+  // The reader restarts at the frames the producer writes next.
+  void restart_reader() noexcept {
+    read_.store(write_.load(std::memory_order_acquire), std::memory_order_release);
+    seen_break_ = break_.load(std::memory_order_acquire);
+    reader_restarts_ = true;
+  }
+
+  TunerRead read(std::array<std::span<float>, 2> destinations) noexcept {
+    TunerRead result;
+    if (channels_ == 0) {
+      return result;
+    }
+    result.channels = channels_;
+    size_t limit = destinations[0].size();
+    for (uint32_t channel = 1; channel < channels_; ++channel) {
+      limit = std::min(limit, destinations[channel].size());
+    }
+    // A break recorded after the write index was loaded concerns frames this read cannot see;
+    // reloading it until it is stable keeps the two consistent.
+    uint64_t latest_break = break_.load(std::memory_order_acquire);
+    uint64_t write = 0;
+    for (int attempt = 0;; ++attempt) {
+      write = write_.load(std::memory_order_acquire);
+      const uint64_t confirmed = break_.load(std::memory_order_acquire);
+      if (confirmed == latest_break) {
+        break;
+      }
+      latest_break = confirmed;
+      if (attempt == 8) {
+        return result;
+      }
+    }
+    uint64_t read = read_.load(std::memory_order_relaxed);
+    result.discontinuity = reader_restarts_;
+    if (latest_break != seen_break_) {
+      seen_break_ = latest_break;
+      result.discontinuity = true;
+      read = std::max(read, latest_break);
+    }
+    if (write - read > limit) {
+      read = write - limit;
+      result.discontinuity = true;
+    }
+    const uint64_t frames = write - read;
+    const uint64_t offset = read % capacity_;
+    const uint64_t first = std::min<uint64_t>(frames, capacity_ - offset);
+    for (uint32_t channel = 0; channel < channels_; ++channel) {
+      const float *ring = samples_.data() + channel * capacity_;
+      std::copy_n(ring + offset, first, destinations[channel].data());
+      std::copy_n(ring, frames - first, destinations[channel].data() + first);
+    }
+    read_.store(read + frames, std::memory_order_release);
+    reader_restarts_ = result.discontinuity && frames == 0;
+    result.frames = frames;
+    return result;
+  }
+
+private:
+  std::vector<float> samples_;
+  uint32_t channels_ = 0;
+  uint64_t capacity_ = 0;
+  alignas(64) std::atomic<uint64_t> write_{0};
+  std::atomic<uint64_t> break_{0};
+  alignas(64) std::atomic<uint64_t> read_{0};
+  uint64_t seen_break_ = 0;
+  // A discontinuity is reported until a read returns the frames that follow it.
+  bool reader_restarts_ = true;
+};
+
 }
 
 AudioError::AudioError(int32_t code, const std::string &operation, const std::string &detail)
@@ -378,6 +485,11 @@ struct AudioSession::CallbackState {
   // Written by the control thread before publishing `queued`.
   uint32_t transition_frames = 0;
   uint64_t incoming_generation = 0;
+  // Settings the callback applies in the block that adopts the replacement.
+  enum class ReplacementSettings : uint8_t { none, carried };
+  ReplacementSettings replacement_settings = ReplacementSettings::none;
+  CoreIoSettings replacement_core_io;
+  TempoSettings replacement_tempo;
 
   // Selects the slot processed outside a crossfade. Written by the control thread while
   // quiescent and by the callback when it completes a crossfade.
@@ -420,6 +532,21 @@ struct AudioSession::CallbackState {
   MeterTotals meter_baseline{};
 
   TakeRecorder take;
+
+  static_assert(std::atomic<TunerTap>::is_always_lock_free);
+  std::atomic<TunerTap> tuner_tap{TunerTap::off};
+  TunerRing tuner;
+
+  static_assert(std::atomic<OutputMute>::is_always_lock_free);
+  std::atomic<OutputMute> output_mute{OutputMute::audible};
+  // Written by the control thread while quiescent.
+  uint32_t mute_ramp_frames = 1;
+  // Callback-owned position on the mute ramp: zero is silent, mute_ramp_frames full level.
+  uint32_t mute_level = 1;
+
+  uint32_t mute_goal() const noexcept {
+    return output_mute.load(std::memory_order_acquire) == OutputMute::muted ? 0 : mute_ramp_frames;
+  }
 
   void meter(uint32_t channel, const float *samples, uint32_t block_frames) noexcept {
     const BlockLevel level = measure(samples, block_frames);
@@ -465,6 +592,7 @@ struct AudioSession::CallbackState {
     midi.reset();
     parameters.reset_counters();
     next_frame_position.store(0, std::memory_order_relaxed);
+    mute_level = mute_goal();
     has_position = false;
     run_generation = 0;
     next_position = 0;
@@ -663,6 +791,12 @@ ae_process_result process_stream(void *user, const ae_audio_block *block) noexce
   state.frames.fetch_add(block->frames, std::memory_order_relaxed);
 
   apply_pending_settings(state, flags);
+  ReplacementStage stage = state.stage.load(std::memory_order_acquire);
+  if (stage == ReplacementStage::queued &&
+      state.replacement_settings == AudioSession::CallbackState::ReplacementSettings::carried) {
+    static_cast<void>(state.core_io.set_settings(state.replacement_core_io));
+    state.tempo.set_settings(state.replacement_tempo);
+  }
   const auto tempo =
       state.tempo.context((flags & VS_PROCESS_DISCONTINUITY) ? VS_TEMPO_DISCONTINUITY : 0);
   for (uint32_t f = 0; f < block->frames; ++f) {
@@ -689,6 +823,9 @@ ae_process_result process_stream(void *user, const ae_audio_block *block) noexce
   }
   state.take.capture(device_input, frames, tempo.beat_position, tempo.bpm,
                      (flags & VS_PROCESS_DISCONTINUITY) != 0);
+  if (state.tuner_tap.load(std::memory_order_acquire) == TunerTap::on) {
+    state.tuner.push(device_input, frames, (flags & VS_PROCESS_DISCONTINUITY) != 0);
+  }
   if (!state.core_io.process_input(device_input, conditioned_dest.data(), block->input_channels,
                                    frames) ||
       !vespera::detail::finite_samples(conditioned.data(), block->input_channels, frames)) {
@@ -699,7 +836,6 @@ ae_process_result process_stream(void *user, const ae_audio_block *block) noexce
   }
   const std::span<const float *const> graph_input(conditioned.data(), block->input_channels);
 
-  ReplacementStage stage = state.stage.load(std::memory_order_acquire);
   if (stage == ReplacementStage::queued) {
     // Requests issued against the old graph must never reach the new one.
     state.parameters.activate_graph(state.incoming_generation);
@@ -793,9 +929,31 @@ ae_process_result process_stream(void *user, const ae_audio_block *block) noexce
   state.meter_totals[1] += frames;
   state.publish_meters();
 
+  const uint32_t mute_goal = state.mute_goal();
   if (state.output_mode != OutputMode::monitor) {
+    state.mute_level = mute_goal;
     silence(*block);
     return AE_PROCESS_SILENCE;
+  }
+  if (state.mute_level == 0 && mute_goal == 0) {
+    silence(*block);
+    return AE_PROCESS_SILENCE;
+  }
+  if (state.mute_level != mute_goal) {
+    const float full = static_cast<float>(state.mute_ramp_frames);
+    for (uint32_t frame = 0; frame < frames; ++frame) {
+      state.mute_level += state.mute_level < mute_goal ? 1 : 0;
+      state.mute_level -= state.mute_level > mute_goal ? 1 : 0;
+      const float gain = static_cast<float>(state.mute_level) / full;
+      if (block->output_channels == 1) {
+        block->outputs[0][frame] = (output[0][frame] * 0.5f + output[1][frame] * 0.5f) * gain;
+      } else {
+        for (uint32_t channel = 0; channel < max_output_channels; ++channel) {
+          block->outputs[channel][frame] = output[channel][frame] * gain;
+        }
+      }
+    }
+    return AE_PROCESS_OK;
   }
   if (block->output_channels == 1) {
     for (uint32_t frame = 0; frame < frames; ++frame) {
@@ -994,6 +1152,9 @@ void AudioSession::set_core_io_settings(const CoreIoSettings &settings) {
         CallbackState::SettingsStage::idle) {
       throw std::logic_error("a core IO settings update is already queued");
     }
+    if (replacement_settings_queued()) {
+      throw std::logic_error("a graph replacement carrying core IO settings is queued");
+    }
     callback.pending_settings = device_core_io(settings, callback.output_channels);
     callback.settings_stage.store(CallbackState::SettingsStage::queued, std::memory_order_release);
   }
@@ -1014,6 +1175,9 @@ void AudioSession::set_tempo_settings(const TempoSettings &settings) {
     if (callback_->tempo_stage.load(std::memory_order_acquire) !=
         CallbackState::SettingsStage::idle) {
       throw std::logic_error("a tempo update is already queued");
+    }
+    if (replacement_settings_queued()) {
+      throw std::logic_error("a graph replacement carrying tempo settings is queued");
     }
     callback_->pending_tempo = settings;
     callback_->tempo_stage.store(CallbackState::SettingsStage::queued, std::memory_order_release);
@@ -1082,6 +1246,40 @@ ParameterResult AudioSession::set_parameter(ParameterToken token, NodeId instanc
   return ParameterResult::stale_token;
 }
 
+void AudioSession::check_replacement_request(const char *operation,
+                                             uint32_t transition_frames) const {
+  require_state(SessionState::running, operation);
+  if (replacement_in_flight()) {
+    throw std::logic_error(std::string(operation) + ": a graph replacement is already in flight");
+  }
+  if (transition_frames == 0 || transition_frames > max_transition_frames()) {
+    throw std::invalid_argument(std::string(operation) + ": transition_frames must be within [1, " +
+                                std::to_string(max_transition_frames()) + "]");
+  }
+  const CallbackState::Slot &slot = callback_->slots[1 - active_slot_];
+  if (slot.graph || slot.adapter) {
+    throw std::logic_error(std::string(operation) + ": replacement slot is still occupied");
+  }
+}
+
+void AudioSession::publish_replacement(std::unique_ptr<Graph> graph, MonoStereoAdapter &&adapter,
+                                       std::vector<NodeMetadata> &&metadata,
+                                       uint32_t transition_frames) {
+  CallbackState &state = *callback_;
+  CallbackState::Slot &slot = state.slots[1 - active_slot_];
+  const uint64_t generation = graph->generation();
+  incoming_latency_frames_ = graph->latency_frames();
+  slot.graph = std::move(graph);
+  slot.adapter.emplace(std::move(adapter));
+  state.transition_frames = transition_frames;
+  state.incoming_generation = generation;
+  state.faded_frames.store(0, std::memory_order_relaxed);
+  incoming_generation_ = generation;
+  incoming_nodes_.swap(metadata);
+  transition_frames_ = transition_frames;
+  state.stage.store(CallbackState::ReplacementStage::queued, std::memory_order_release);
+}
+
 void AudioSession::request_graph_replacement(std::unique_ptr<Graph> candidate,
                                              uint32_t transition_frames) {
   require_state(SessionState::running, "request_graph_replacement");
@@ -1091,28 +1289,12 @@ void AudioSession::request_graph_replacement(std::unique_ptr<Graph> candidate,
   if (!candidate) {
     throw std::invalid_argument("request_graph_replacement requires a graph");
   }
-  if (transition_frames == 0 || transition_frames > max_transition_frames()) {
-    throw std::invalid_argument("request_graph_replacement: transition_frames must be within [1, " +
-                                std::to_string(max_transition_frames()) + "]");
-  }
-
-  CallbackState &state = *callback_;
-  const uint32_t incoming_slot = 1 - active_slot_;
-  CallbackState::Slot &slot = state.slots[incoming_slot];
-  if (slot.graph || slot.adapter) {
-    throw std::logic_error("request_graph_replacement: replacement slot is still occupied");
-  }
+  check_replacement_request("request_graph_replacement", transition_frames);
   candidate->prepare(Format{static_cast<double>(info_.sample_rate), info_.max_frames_per_block,
                             info_.graph_channels});
   std::optional<MonoStereoAdapter> adapter;
   std::vector<NodeMetadata> metadata;
   try {
-    if (candidate->latency_frames() != info_.graph_latency_frames) {
-      throw std::invalid_argument("request_graph_replacement: replacement latency of " +
-                                  std::to_string(candidate->latency_frames()) +
-                                  " frames differs from the active " +
-                                  std::to_string(info_.graph_latency_frames) + " frames");
-    }
     metadata = candidate->nodes();
     adapter.emplace(*candidate, info_.max_frames_per_block, info_.graph_channels);
   } catch (...) {
@@ -1122,17 +1304,46 @@ void AudioSession::request_graph_replacement(std::unique_ptr<Graph> candidate,
     }
     throw;
   }
+  retirement_ = Retirement::destroy;
+  callback_->replacement_settings = CallbackState::ReplacementSettings::none;
+  publish_replacement(std::move(candidate), std::move(*adapter), std::move(metadata),
+                      transition_frames);
+}
 
-  const uint64_t generation = candidate->generation();
-  slot.graph = std::move(candidate);
-  slot.adapter.emplace(std::move(*adapter));
-  state.transition_frames = transition_frames;
-  state.incoming_generation = generation;
-  state.faded_frames.store(0, std::memory_order_relaxed);
-  incoming_generation_ = generation;
-  incoming_nodes_.swap(metadata);
-  transition_frames_ = transition_frames;
-  state.stage.store(CallbackState::ReplacementStage::queued, std::memory_order_release);
+void AudioSession::request_staged_replacement(StagedGraph &next, uint32_t transition_frames,
+                                              const CoreIoSettings &core_io,
+                                              const TempoSettings &tempo) {
+  check_replacement_request("request_staged_replacement", transition_frames);
+  if (!next.graph_ || !next.adapter_) {
+    throw std::invalid_argument("request_staged_replacement requires a staged graph");
+  }
+  CallbackState &state = *callback_;
+  if (!validate_core_io_settings(core_io) ||
+      (core_io.transpose_semitones != 0.0f &&
+       state.core_io.transpose_latency() == TransposeLatency::none)) {
+    throw std::invalid_argument("core IO settings are invalid for this prepared stream");
+  }
+  if (!validate_tempo_settings(tempo)) {
+    throw std::invalid_argument("invalid tempo settings");
+  }
+  static_assert(std::is_nothrow_move_constructible_v<MonoStereoAdapter>);
+  static_assert(std::is_nothrow_copy_assignable_v<CoreIoSettings> &&
+                std::is_nothrow_copy_assignable_v<TempoSettings>);
+  retirement_ = Retirement::hand_back;
+  state.replacement_settings = CallbackState::ReplacementSettings::carried;
+  state.replacement_core_io = device_core_io(core_io, state.output_channels);
+  state.replacement_tempo = tempo;
+  incoming_core_io_settings_ = core_io;
+  MonoStereoAdapter adapter(std::move(*next.adapter_));
+  next.adapter_.reset();
+  std::vector<NodeMetadata> metadata;
+  metadata.swap(next.metadata_);
+  publish_replacement(std::move(next.graph_), std::move(adapter), std::move(metadata),
+                      transition_frames);
+}
+
+std::unique_ptr<Graph> AudioSession::take_retired_graph() noexcept {
+  return std::move(retired_graph_);
 }
 
 AudioSession::StagedGraph AudioSession::stage_graph(std::unique_ptr<Graph> candidate) const {
@@ -1202,16 +1413,37 @@ bool AudioSession::replacement_in_flight() const noexcept {
   return callback_->stage.load(std::memory_order_acquire) != CallbackState::ReplacementStage::idle;
 }
 
+bool AudioSession::replacement_settings_queued() const noexcept {
+  return callback_->stage.load(std::memory_order_acquire) ==
+             CallbackState::ReplacementStage::queued &&
+         callback_->replacement_settings == CallbackState::ReplacementSettings::carried;
+}
+
+void AudioSession::release_replacement_graph(uint32_t slot) noexcept {
+  CallbackState::Slot &released = callback_->slots[slot];
+  if (retirement_ == Retirement::destroy) {
+    released.destroy();
+    return;
+  }
+  released.adapter.reset();
+  retired_graph_ = std::move(released.graph);
+}
+
 void AudioSession::retire_replacement() noexcept {
   CallbackState &state = *callback_;
   const uint32_t outgoing = active_slot_;
   active_slot_ = 1 - outgoing;
-  state.slots[outgoing].destroy();
+  release_replacement_graph(outgoing);
   prepared_nodes_.swap(incoming_nodes_);
   incoming_nodes_.clear();
   graph_generation_ = incoming_generation_;
   incoming_generation_ = 0;
+  info_.graph_latency_frames = incoming_latency_frames_;
   transition_frames_ = 0;
+  if (state.replacement_settings == CallbackState::ReplacementSettings::carried) {
+    core_io_settings_ = incoming_core_io_settings_;
+    state.replacement_settings = CallbackState::ReplacementSettings::none;
+  }
   ++committed_transitions_;
   state.stage.store(CallbackState::ReplacementStage::idle, std::memory_order_release);
 }
@@ -1222,10 +1454,11 @@ void AudioSession::settle_replacement() noexcept {
   case CallbackState::ReplacementStage::idle:
     return;
   case CallbackState::ReplacementStage::queued:
-    state.slots[1 - active_slot_].destroy();
+    release_replacement_graph(1 - active_slot_);
     incoming_nodes_.clear();
     incoming_generation_ = 0;
     transition_frames_ = 0;
+    state.replacement_settings = CallbackState::ReplacementSettings::none;
     ++cancelled_transitions_;
     state.stage.store(CallbackState::ReplacementStage::idle, std::memory_order_relaxed);
     return;
@@ -1355,6 +1588,12 @@ void AudioSession::prepare_graph(const StreamConfig &config, std::unique_ptr<Gra
     state.midi_sample_rate = format.sample_rate;
     state.beat_position.store(config.initial_beat, std::memory_order_relaxed);
     state.clicks.resize(format.max_frames_per_block);
+    state.tuner.allocate(input_count,
+                         std::max<uint64_t>(static_cast<uint64_t>(std::ceil(format.sample_rate *
+                                                                            tuner_buffer_seconds)),
+                                            2ull * format.max_frames_per_block));
+    state.mute_ramp_frames = std::max<uint32_t>(
+        1, static_cast<uint32_t>(std::lround(format.sample_rate * output_mute_ramp_seconds)));
     state.tempo_stage.store(CallbackState::SettingsStage::idle, std::memory_order_relaxed);
     info.core_io_latency_frames = state.core_io.input_latency_frames();
     std::vector<float> conditioned_input(static_cast<size_t>(format.max_frames_per_block) *
@@ -1594,6 +1833,39 @@ void AudioSession::stop_take() noexcept {
 }
 
 TakeStatus AudioSession::take_status() const { return callback_->take.status(); }
+
+void AudioSession::set_tuner_tap(TunerTap tap) noexcept {
+  CallbackState &state = *callback_;
+  if (tap == TunerTap::on && state.tuner_tap.load(std::memory_order_relaxed) == TunerTap::off) {
+    state.tuner.restart_reader();
+  }
+  state.tuner_tap.store(tap, std::memory_order_release);
+}
+
+TunerTap AudioSession::tuner_tap() const noexcept {
+  return callback_->tuner_tap.load(std::memory_order_relaxed);
+}
+
+TunerRead AudioSession::read_tuner_input(std::array<std::span<float>, 2> destinations) noexcept {
+  if (callback_->tuner_tap.load(std::memory_order_relaxed) == TunerTap::off ||
+      (state_ != SessionState::prepared && state_ != SessionState::running)) {
+    return {};
+  }
+  TunerRead result = callback_->tuner.read(destinations);
+  result.sample_rate = info_.sample_rate;
+  return result;
+}
+
+void AudioSession::set_output_mute(OutputMute mute) noexcept {
+  callback_->output_mute.store(mute, std::memory_order_release);
+  if (!callback_installed_) {
+    callback_->mute_level = callback_->mute_goal();
+  }
+}
+
+OutputMute AudioSession::output_mute() const noexcept {
+  return callback_->output_mute.load(std::memory_order_relaxed);
+}
 
 const StreamInfo &AudioSession::stream_info() const {
   if (state_ != SessionState::prepared && state_ != SessionState::running) {

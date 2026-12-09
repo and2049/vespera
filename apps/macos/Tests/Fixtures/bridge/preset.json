@@ -1,0 +1,221 @@
+{
+  "amp": {
+    "binary": "/Library/Audio/Plug-Ins/vespera/Amps/example.vespera/amp.so",
+    "files": [
+      {
+        "bytes": 48000,
+        "name": "room.wav",
+        "path": "/Library/Audio/Plug-Ins/vespera/Amps/example.vespera/impulses/room.wav",
+        "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "slot": 1,
+        "state": "present"
+      },
+      {
+        "bytes": 96000,
+        "name": "hall.wav",
+        "path": "",
+        "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "slot": 2,
+        "state": "missing"
+      }
+    ],
+    "module": "org.example.amp",
+    "parameters": [
+      {
+        "id": 1,
+        "value": 1
+      },
+      {
+        "id": 2,
+        "value": 0.25
+      }
+    ],
+    "resources": "/Library/Audio/Plug-Ins/vespera/Amps/example.vespera",
+    "state": {
+      "data": "00ff10",
+      "schema": 2
+    },
+    "version": "1.2.0"
+  },
+  "cabinet": [
+    {
+      "binary": "/Library/Audio/Plug-Ins/vespera/Cabinets/example.vespera/cab.so",
+      "module": "org.example.cab",
+      "parameters": [
+        {
+          "id": 1,
+          "value": 0.5
+        }
+      ],
+      "resources": "/Library/Audio/Plug-Ins/vespera/Cabinets/example.vespera",
+      "slot": "cabinet",
+      "version": "1.0.0"
+    }
+  ],
+  "eq": [
+    {
+      "binary": "/Library/Audio/Plug-Ins/vespera/Amps/example.vespera/eq.so",
+      "module": "org.example.amp.eq",
+      "parameters": [
+        {
+          "id": 1,
+          "value": 1
+        },
+        {
+          "id": 2,
+          "value": 0.5
+        }
+      ],
+      "resources": "/Library/Audio/Plug-Ins/vespera/Amps/example.vespera",
+      "slot": "eq",
+      "version": "1.2.0"
+    }
+  ],
+  "globals": {
+    "doublerEnabled": true,
+    "doublerTime": 12.5,
+    "gateEnabled": true,
+    "gateThreshold": -60,
+    "inputGain": 3,
+    "outputGain": -1.5,
+    "stereoInput": false,
+    "transpose": 0
+  },
+  "op": "preset",
+  "postFX": [
+    {
+      "binary": "/Library/Audio/Plug-Ins/vespera/Post FX/delay.vespera/delay.so",
+      "module": "org.example.delay",
+      "parameters": [
+        {
+          "id": 1,
+          "value": 1
+        },
+        {
+          "id": 2,
+          "value": 0.375
+        }
+      ],
+      "resources": "/Library/Audio/Plug-Ins/vespera/Post FX/delay.vespera",
+      "slot": "post-fx.0",
+      "state": {
+        "data": "0a0b",
+        "schema": 1
+      },
+      "version": "1.0.0"
+    }
+  ],
+  "preFX": [
+    {
+      "binary": "/Library/Audio/Plug-Ins/vespera/Pre FX/drive.vespera/drive.so",
+      "module": "org.example.drive",
+      "parameters": [
+        {
+          "id": 1,
+          "value": 1
+        },
+        {
+          "id": 2,
+          "value": 0.5
+        }
+      ],
+      "resources": "/Library/Audio/Plug-Ins/vespera/Pre FX/drive.vespera",
+      "slot": "pre-fx.0",
+      "version": "1.0.0"
+    },
+    {
+      "binary": "/Library/Audio/Plug-Ins/vespera/Pre FX/fuzz.vespera/fuzz.so",
+      "bypassed": true,
+      "module": "org.example.fuzz",
+      "parameters": [
+        {
+          "id": 1,
+          "value": 0
+        }
+      ],
+      "resources": "/Library/Audio/Plug-Ins/vespera/Pre FX/fuzz.vespera",
+      "slot": "a1b2c3d4-0000-4000-8000-000000000001",
+      "version": "1.0.0"
+    }
+  ],
+  "specialFX": [
+    {
+      "binary": "/Library/Audio/Plug-Ins/vespera/Special FX/chorus.vespera/chorus.so",
+      "module": "org.example.chorus",
+      "parameters": [
+        {
+          "id": 1,
+          "value": 1
+        },
+        {
+          "id": 2,
+          "value": 0.5
+        }
+      ],
+      "placement": "after-eq",
+      "resources": "/Library/Audio/Plug-Ins/vespera/Special FX/chorus.vespera",
+      "routing": {
+        "input": "chain-input",
+        "mix": {
+          "law": "crossfade",
+          "parameter": 2
+        }
+      },
+      "slot": "specialFX.org.example.chorus",
+      "version": "2.0.0"
+    },
+    {
+      "binary": "/Library/Audio/Plug-Ins/vespera/Special FX/reverb.vespera/reverb.so",
+      "module": "org.example.reverb",
+      "parameters": [
+        {
+          "id": 1,
+          "value": 1
+        },
+        {
+          "id": 2,
+          "value": 0.75
+        },
+        {
+          "id": 3,
+          "value": 1
+        }
+      ],
+      "resources": "/Library/Audio/Plug-Ins/vespera/Special FX/reverb.vespera",
+      "routingSelector": {
+        "parameter": 3,
+        "routes": [
+          {
+            "placement": "before-pre-fx"
+          },
+          {
+            "placement": "after-eq",
+            "routing": {
+              "input": "chain-input",
+              "mix": {
+                "law": "crossfade",
+                "parameter": 2
+              }
+            }
+          }
+        ]
+      },
+      "slot": "specialFX.org.example.reverb",
+      "version": "1.0.0"
+    },
+    {
+      "binary": "/Library/Audio/Plug-Ins/vespera/Special FX/octave.vespera/octave.so",
+      "module": "org.example.octave",
+      "parameters": [
+        {
+          "id": 1,
+          "value": 0
+        }
+      ],
+      "placement": "before-amp",
+      "resources": "/Library/Audio/Plug-Ins/vespera/Special FX/octave.vespera",
+      "slot": "specialFX.org.example.octave",
+      "version": "1.0.0"
+    }
+  ]
+}

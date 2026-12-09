@@ -38,10 +38,10 @@ private final class SpecialFXFixture {
   #expect(catalog.modules.map(\.id) == ["org.example.special-a", "org.example.special-b"])
   #expect(catalog.active.isEmpty && catalog.activeModules.isEmpty)
   #expect(catalog.shownModule?.id == "org.example.special-a")
-  #expect(try catalog.audioDescriptions().isEmpty)
+  #expect(try wireArray(catalog.audioDescriptions()).isEmpty)
 
   var requests: [[[String: Any]]] = []
-  catalog.onChange = { requests.append($0) }
+  catalog.onChange = { requests.append(try wireArray($0)) }
   let original = try #require(catalog.shownModule)
   try original.setValue(1, 0.25)
   catalog.show(1)
@@ -63,7 +63,7 @@ private final class SpecialFXFixture {
     ["org.example.special-a", "org.example.special-b"], placements: ["before-pre-fx"])
   let catalog = SpecialFXCatalog(directory: fixture.root)
   var requests: [[[String: Any]]] = []
-  catalog.onChange = { requests.append($0) }
+  catalog.onChange = { requests.append(try wireArray($0)) }
 
   catalog.setActive("org.example.special-b", true)
   catalog.setActive("org.example.special-a", true)
@@ -78,7 +78,7 @@ private final class SpecialFXFixture {
   #expect(section.map { $0["placement"] as? String } == ["before-pre-fx", "after-cabinet"])
   #expect(section.map { $0["module"] as? String } == catalog.modules.map(\.id))
   #expect(
-    try catalog.audioDescriptions().map { $0["slot"] as? String }
+    try wireArray(catalog.audioDescriptions()).map { $0["slot"] as? String }
       == section.map { $0["slot"] as? String })
 
   catalog.setActive("org.example.special-a", true)
@@ -89,7 +89,7 @@ private final class SpecialFXFixture {
   catalog.setActive("org.example.special-a", false)
   #expect(catalog.active == ["org.example.special-a", "org.example.special-b"])
   #expect(catalog.error == "Rejected")
-  catalog.onChange = { requests.append($0) }
+  catalog.onChange = { requests.append(try wireArray($0)) }
   catalog.setActive("org.example.special-a", false)
   #expect(catalog.active == ["org.example.special-b"] && catalog.error == nil)
   #expect(requests.last?.map { $0["slot"] as? String } == ["specialFX.org.example.special-b"])
@@ -97,7 +97,7 @@ private final class SpecialFXFixture {
   // An inactive module's edits change its control instance only.
   let inactive = try #require(catalog.modules.first { $0.id == "org.example.special-a" })
   try inactive.setValue(1, 0.5)
-  #expect(try catalog.audioDescriptions().count == 1)
+  #expect(try wireArray(catalog.audioDescriptions()).count == 1)
 
   catalog.restore(shown: 0, active: ["org.example.special-a", "org.example.uninstalled"])
   #expect(catalog.active == ["org.example.special-a"] && catalog.shownIndex == 0)
@@ -123,7 +123,7 @@ private final class SpecialFXFixture {
     }
   }
   audio.specialFX.setActive("org.example.special-b", true)
-  let configuration = try audio.startConfiguration()
+  let configuration = try wireObject(audio.startConfiguration())
   let section = try #require(configuration["specialFX"] as? [[String: Any]])
   #expect(section.map { $0["slot"] as? String } == ["specialFX.org.example.special-b"])
   let rig = try audio.captureRig()
@@ -147,7 +147,7 @@ private final class SpecialFXFixture {
   let b = catalog.modules[1]
   let power = try #require(a.bypassParameter)
   func section() throws -> [String] {
-    try catalog.audioDescriptions().compactMap { $0["module"] as? String }
+    try wireArray(catalog.audioDescriptions()).compactMap { $0["module"] as? String }
   }
 
   // Outside the chain every module shows its power off.
@@ -296,7 +296,7 @@ private func load(_ package: TestModulePackage) throws -> LoadedModule {
     cabinets: CabinetCatalog(directory: empty), specialFX: catalog, defaults: MemoryDefaults())
   defer { audio.stop() }
   for module in catalog.modules { catalog.setActive(module.id, true) }
-  let section = try catalog.audioDescriptions()
+  let section = try wireArray(catalog.audioDescriptions())
   #expect(section[0]["placement"] == nil && section[0]["routing"] == nil)
   #expect(
     NSDictionary(dictionary: section[0]["routingSelector"] as? [String: Any] ?? [:])
@@ -319,10 +319,11 @@ private func load(_ package: TestModulePackage) throws -> LoadedModule {
   #expect(redraws == 1 && selected.route.branch != nil)
   #expect(
     NSDictionary(
-      dictionary: try catalog.audioDescriptions()[0]["routingSelector"] as? [String: Any] ?? [:])
+      dictionary: try wireArray(catalog.audioDescriptions())[0]["routingSelector"]
+        as? [String: Any] ?? [:])
       == ["parameter": 3, "routes": routes] as NSDictionary)
   let parameters = try #require(
-    try catalog.audioDescriptions()[0]["parameters"] as? [[String: Any]])
+    try wireArray(catalog.audioDescriptions())[0]["parameters"] as? [[String: Any]])
   #expect(parameters.first { $0["id"] as? UInt32 == 3 }?["value"] as? Float == 1)
 
   // A rejected selector change keeps the control value and its route.

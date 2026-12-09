@@ -5,6 +5,8 @@
 #include "filters_bench.hpp"
 #include "wav.hpp"
 
+#include <vespera/dsp/pitch.hpp>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -12,7 +14,9 @@
 #include <cstdlib>
 #include <exception>
 #include <map>
+#include <optional>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -86,6 +90,12 @@ commands:
       block. Also prints nanoseconds per sample with fixed controls and with an SVF
       try_set_controls or crossover configure before every sample, on distinct controls.
       These are measurements of this build and machine, not guarantees.
+  tuner PATH [--channel 0]
+      Runs vespera::dsp::Tuner over one channel of a WAV file and prints one row per 20 ms
+      analysis frame: time, window level, the raw frame estimate and its clarity, and the
+      stabilised reading with its nearest equal-tempered note (A4 = 440 Hz) and offset in
+      cents. Ends with the time the tuner spent per frame, which includes the per-sample
+      filtering between frames.
 
 chain SPEC is comma-separated stages applied in order to every channel:
   identity            no processing
@@ -934,6 +944,83 @@ int filters(const Arguments &arguments) {
   return 0;
 }
 
+// Tuner readings are at least 25 Hz, so the MIDI note number is positive.
+std::string note_text(double frequency, double &cents) {
+  constexpr const char *names[] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+  const double midi = 69.0 + 12.0 * std::log2(frequency / 440.0);
+  const long nearest = std::lround(midi);
+  cents = 100.0 * (midi - static_cast<double>(nearest));
+  return names[nearest % 12] + std::to_string(nearest / 12 - 1);
+}
+
+int tuner(const Arguments &arguments) {
+  if (arguments.positional.size() != 1) {
+    throw UsageError("tuner needs exactly one WAV path");
+  }
+  const bench::WavAudio audio = bench::read_wav_file(arguments.positional[0]);
+  const std::size_t channel = arguments.count("channel", 0, 0, audio.channels - 1u);
+  const std::vector<float> samples = audio.channel(channel);
+  const double rate = audio.sample_rate;
+  vespera::dsp::Tuner tuner;
+  tuner.prepare(rate);
+  vespera::dsp::PitchDetector detector;
+  detector.prepare(rate);
+  const std::size_t hop = detector.frame_samples();
+  std::printf("%s: %u Hz, channel %zu of %u, %zu frames (%.3f s); analysis at %.0f Hz every %zu "
+              "samples\n",
+              arguments.positional[0].c_str(), audio.sample_rate, channel, audio.channels,
+              samples.size(), static_cast<double>(samples.size()) / rate, detector.analysis_rate(),
+              hop);
+  std::printf("%8s %8s %10s %7s %10s %-4s %7s\n", "time s", "dBFS", "raw Hz", "clarity",
+              "reading Hz", "note", "cents");
+  double busy = 0.0;
+  std::size_t frames = 0;
+  std::size_t readings = 0;
+  for (std::size_t position = 0; position < samples.size(); position += hop) {
+    const std::span<const float> chunk =
+        std::span(samples).subspan(position, std::min(hop, samples.size() - position));
+    const auto start = std::chrono::steady_clock::now();
+    tuner.push(chunk);
+    busy += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    bool analysed = false;
+    for (const float sample : chunk) {
+      analysed = detector.process(sample) || analysed;
+    }
+    if (!analysed) {
+      continue;
+    }
+    ++frames;
+    const vespera::dsp::PitchFrame &frame = detector.frame();
+    char text[32];
+    std::string raw = "-";
+    if (frame.frequency > 0.0f) {
+      std::snprintf(text, sizeof text, "%.3f", static_cast<double>(frame.frequency));
+      raw = text;
+    }
+    std::string reading = "-";
+    std::string note;
+    std::string offset;
+    if (const std::optional<float> frequency = tuner.frequency()) {
+      ++readings;
+      double cents = 0.0;
+      note = note_text(*frequency, cents);
+      std::snprintf(text, sizeof text, "%.3f", static_cast<double>(*frequency));
+      reading = text;
+      std::snprintf(text, sizeof text, "%+.2f", cents);
+      offset = text;
+    }
+    std::printf("%8.3f %8s %10s %7.3f %10s %-4s %7s\n",
+                static_cast<double>(position + chunk.size()) / rate, db_text(frame.level).c_str(),
+                raw.c_str(), static_cast<double>(frame.clarity), reading.c_str(), note.c_str(),
+                offset.c_str());
+  }
+  std::printf("%zu frames, %zu with a reading; tuner time %.1f us per frame (%.3f%% of real "
+              "time)\n",
+              frames, readings, frames == 0 ? 0.0 : busy / static_cast<double>(frames) * 1e6,
+              samples.empty() ? 0.0 : busy / (static_cast<double>(samples.size()) / rate) * 100.0);
+  return 0;
+}
+
 }
 
 int main(int argc, char **argv) {
@@ -982,6 +1069,9 @@ int main(int argc, char **argv) {
       return delay(parse_arguments(argc, argv,
                                    {"rates", "capacities", "taps", "blocks", "seconds", "repeats",
                                     "modes", "kernels", "reset", "allpasses"}));
+    }
+    if (command == "tuner") {
+      return tuner(parse_arguments(argc, argv, {"channel"}));
     }
     if (command == "filters") {
       return filters(parse_arguments(

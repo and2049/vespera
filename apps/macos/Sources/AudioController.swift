@@ -103,6 +103,21 @@ struct AudioStatus: Decodable {
   let candidate: CandidatePreparationStatus?
   var recording: RecordingStatus? = nil
   var reamp: ReampStatus? = nil
+  /// Present only while the tuner is enabled.
+  var tuner: TunerStatus? = nil
+
+  /// Why audio that was started is not playing and will not begin by itself. Nil while it plays,
+  /// and while the stream is open and waiting for its first rig to be prepared.
+  var failure: String? {
+    switch state {
+    case .running: return nil
+    case .prepared:
+      guard case .failed(let reason) = RigPreparation(candidate) else { return nil }
+      return "Audio could not start: \(reason)"
+    case .stopped, .recoveryRequired, .unknown:
+      return "Audio stopped: \(recovery) (\(lastError)). Check Audio Settings and restart."
+    }
+  }
 }
 
 struct CandidatePreparationStatus: Decodable {
@@ -338,7 +353,7 @@ final class AudioController: ObservableObject {
     suspend: { [weak self] in
       guard let self else { return }
       self.mappingCoordinator.releaseGates()
-      _ = try self.bridge?.request(.stop)
+      _ = try self.bridge?.send(StopRequest())
       self.transition(to: .suspended)
       self.meters.reset()
     },
@@ -394,12 +409,11 @@ final class AudioController: ObservableObject {
   /// Input recording and offline rendering through the current rig.
   private(set) lazy var takes = TakeController(
     directory: takeDirectory, defaults: defaults, prompts: .standard,
-    request: { [weak self] request in
-      guard let self else { throw AmpError.message("Audio backend is unavailable.") }
-      guard let bridge = self.bridge else {
+    bridge: { [weak self] in
+      guard let bridge = self?.bridge else {
         throw AmpError.message("Audio backend is unavailable.")
       }
-      return try bridge.request(request)
+      return bridge
     },
     isAudioRunning: { [weak self] in self?.state == .running },
     configuration: { [weak self] in
@@ -410,6 +424,16 @@ final class AudioController: ObservableObject {
     blockSize: { [weak self] in Int(self?.configuration.bufferSize ?? 128) },
     report: { [weak self] error in self?.report(error) },
     notify: { [weak self] message in self?.notice = message })
+  /// Pitch detection for the tuner panel; its readings arrive with each running status.
+  private(set) lazy var tuner = TunerController(
+    defaults: defaults,
+    bridge: { [weak self] in
+      guard let bridge = self?.bridge else {
+        throw AmpError.message("Audio backend is unavailable.")
+      }
+      return bridge
+    },
+    report: { [weak self] error in self?.report(error) })
   private static let decoder = JSONDecoder()
 
   var inputDevice: AudioDeviceInfo? { devices.first { $0.id == configuration.inputDevice } }
@@ -471,7 +495,7 @@ final class AudioController: ObservableObject {
     {
       tempo = settings
     }
-    _ = try bridge?.request(.tempo, ["tempo": try AudioBridge.object(tempo)])
+    _ = try bridge?.send(TempoRequest(tempo: tempo))
     moduleTiming.bpm = tempo.bpm
     preFX.timing = moduleTiming
     postFX.timing = moduleTiming
@@ -506,7 +530,7 @@ final class AudioController: ObservableObject {
     specialFX.onChange = { [weak self] modules in
       self?.rigEdited()
       guard let self, self.state == .running else { return }
-      try self.requestRigChange(["op": BridgeOp.specialFX.rawValue, "modules": modules])
+      try self.requestRigChange(SpecialFXRequest(modules: modules))
     }
     for module in specialFX.modules {
       module.timing = moduleTiming
@@ -520,11 +544,14 @@ final class AudioController: ObservableObject {
       }
     }
     for catalog in [preFX, postFX] {
-      let operation = catalog.position.operation
+      let position = catalog.position
       catalog.onChange = { [weak self] modules in
         self?.rigEdited()
         guard let self, self.state == .running else { return }
-        try self.requestRigChange(["op": operation.rawValue, "modules": modules])
+        switch position {
+        case .pre: try self.requestRigChange(PreFXRequest(modules: modules))
+        case .post: try self.requestRigChange(PostFXRequest(modules: modules))
+        }
       }
       catalog.onParameterChange = { [weak self] slot, id, value in
         self?.rigEdited()
@@ -604,11 +631,10 @@ final class AudioController: ObservableObject {
 
   /// Sends a request that can start replacing the rig. Its reply is the audio status, so a
   /// pending replacement switches polling to the fast cadence at once.
-  private func requestRigChange(_ request: [String: Any]) throws {
+  private func requestRigChange<Request: BridgeRequest>(_ request: Request) throws
+  where Request.Reply == OptionalReply<RigChangeStatus> {
     guard let bridge else { return }
-    let reply = try bridge.request(request)
-    struct Reply: Decodable { let candidate: CandidatePreparationStatus? }
-    guard let candidate = try? Self.decoder.decode(Reply.self, from: reply).candidate,
+    guard let candidate = try bridge.send(request).value?.candidate,
       RigPreparation(candidate) == .preparing
     else { return }
     pendingSwitch = candidate
@@ -620,9 +646,7 @@ final class AudioController: ObservableObject {
   /// Forwards a live parameter change to the audio side; the active amp's own parameters have no
   /// slot. A failure is reported and rethrown, so the control that changed also rejects it.
   private func sendParameter(slot: String?, id: UInt32, value: Float) throws {
-    var fields: [String: Any] = ["id": id, "value": value]
-    if let slot { fields["slot"] = slot }
-    do { _ = try bridge?.request(.parameter, fields) } catch {
+    do { _ = try bridge?.send(ParameterRequest(slot: slot, id: id, value: value)) } catch {
       report(error)
       throw error
     }
@@ -632,6 +656,7 @@ final class AudioController: ObservableObject {
   /// sleep suspends and a wake recovers; any failure ends in failed; stop ends in stopped.
   private func transition(to next: State) {
     state = next
+    if next != .running { tuner.apply(nil) }
     updateCadence()
   }
 
@@ -639,8 +664,7 @@ final class AudioController: ObservableObject {
 
   func refreshDevices() throws {
     guard let bridge else { throw AmpError.message("Audio backend is unavailable.") }
-    let data = try bridge.request(.devices)
-    devices = try Self.decoder.decode([AudioDeviceInfo].self, from: data).filter {
+    devices = try bridge.send(DevicesRequest()).filter {
       $0.backend == "coreaudio"
     }
   }
@@ -740,11 +764,10 @@ final class AudioController: ObservableObject {
     try proposed.validate(devices: devices)
     if cabinets.amp !== amps.activeAmp { try cabinets.setAmp(amps.activeAmp) }
     guard let bridge else { throw AmpError.message("Audio backend is unavailable.") }
-    var payload = try startConfiguration()
-    payload["audio"] = try AudioBridge.object(proposed)
-    payload["tempo"] = try AudioBridge.object(tempo)
-    let data = try bridge.request(.start, ["configuration": payload])
-    apply(status: try Self.decoder.decode(AudioStatus.self, from: data))
+    var rig = try startConfiguration()
+    rig.audio = proposed
+    rig.tempo = tempo
+    apply(status: try bridge.send(StartRequest(configuration: rig)))
     configuration = proposed
     globals.stereoInput = proposed.inputChannels.count == 2
     pendingGlobals = nil
@@ -756,7 +779,7 @@ final class AudioController: ObservableObject {
   func stop() {
     powerRecovery.cancel()
     do {
-      _ = try bridge?.request(.stop)
+      _ = try bridge?.send(StopRequest())
       transition(to: .stopped)
       moduleStatuses = []
     } catch {
@@ -770,6 +793,7 @@ final class AudioController: ObservableObject {
     powerRecovery.shutdown()
     if case .active(_, let timer) = polling { timer.invalidate() }
     polling = .shutDown
+    tuner.close()
     stop()
     deviceStore.stop()
   }
@@ -782,17 +806,16 @@ final class AudioController: ObservableObject {
     guard state == .running else {
       guard takes.needsStatus else { return }
       do {
-        takes.apply(try Self.decoder.decode(AudioStatus.self, from: bridge.request(.status)))
+        takes.apply(try bridge.send(StatusRequest()))
       } catch { report(error) }
       return
     }
     do {
       if let pendingGlobals {
-        _ = try bridge.request(.globals, ["globals": try AudioBridge.object(pendingGlobals)])
+        _ = try bridge.send(GlobalsRequest(globals: pendingGlobals))
         self.pendingGlobals = nil
       }
-      let current = try Self.decoder.decode(
-        AudioStatus.self, from: bridge.request(.status))
+      let current = try bridge.send(StatusRequest())
       apply(status: current)
       if midiSource != current.midiSource ?? 0 {
         mappingCoordinator.releaseGates()
@@ -802,10 +825,9 @@ final class AudioController: ObservableObject {
       }
       moduleTiming.beat = current.beat ?? 0
       meters.update(input: current.input, output: current.output)
-      if current.state != .running && !(current.state == .prepared && current.candidate != nil) {
+      if let failure = current.failure {
         transition(to: .failed)
-        error =
-          "Audio stopped: \(current.recovery) (\(current.lastError)). Check Audio Settings and restart."
+        error = failure
         meters.reset()
       }
     } catch { report(error) }
@@ -820,6 +842,7 @@ final class AudioController: ObservableObject {
     if pulse != beatPulse { beatPulse = pulse }
     updateCadence()
     takes.apply(current)
+    tuner.apply(current.tuner)
     let modules = current.candidate?.modules ?? current.modules ?? []
     if modules != moduleStatuses { moduleStatuses = modules }
     var selected: [(String, LoadedModule)] = []
@@ -870,7 +893,7 @@ final class AudioController: ObservableObject {
     guard settings.isValid else { return }
     do {
       guard let bridge else { throw AmpError.message("Audio backend is unavailable.") }
-      _ = try bridge.request(.tempo, ["tempo": try AudioBridge.object(settings)])
+      _ = try bridge.send(TempoRequest(tempo: settings))
       tempo = settings
       moduleTiming.bpm = settings.bpm
       persist()
@@ -880,8 +903,7 @@ final class AudioController: ObservableObject {
   func tapTempo() {
     do {
       guard let bridge else { throw AmpError.message("Audio backend is unavailable.") }
-      let settings = try Self.decoder.decode(
-        TempoSettings.self, from: bridge.request(.tap))
+      let settings = try bridge.send(TapRequest())
       tempo = settings
       moduleTiming.bpm = settings.bpm
       persist()
@@ -900,27 +922,25 @@ final class AudioController: ObservableObject {
   private func rigEdited() { onRigEdit?() }
 
   /// One atomic bridge change for the amp and everything it owns or links: cabinet and EQ.
-  static func rigRequest(amp: LoadedModule?, cabinet: LoadedModule?) throws -> [String: Any] {
-    [
-      "op": BridgeOp.rig.rawValue, "amp": try amp?.audioDescription() ?? NSNull(),
-      "cabinet": try RigStager.cabinetDescription(cabinet),
-      "eq": try RigStager.equalizerDescription(amp),
-    ]
+  static func rigRequest(amp: LoadedModule?, cabinet: LoadedModule?) throws -> RigRequest {
+    RigRequest(
+      amp: try amp?.audioDescription(), cabinet: try RigStager.cabinetDescription(cabinet),
+      eq: try RigStager.equalizerDescription(amp))
   }
 
-  private func submit(_ request: [String: Any]) throws {
+  private func submit(_ request: PresetRequest) throws {
     guard state == .running else { return }
     guard bridge != nil else { throw AmpError.message("Audio backend is unavailable.") }
     try requestRigChange(request)
   }
 
   /// The preset request describing what is currently shown, used to restore the audio side.
-  private func currentRigRequest() throws -> [String: Any] {
+  private func currentRigRequest() throws -> PresetRequest {
     try stager.currentRigRequest(globals: globals)
   }
 
   /// The module sections and global controls audio starts with: what is currently shown.
-  func startConfiguration() throws -> [String: Any] {
+  func startConfiguration() throws -> RigConfiguration {
     try stager.startConfiguration(globals: globals)
   }
 
@@ -963,18 +983,17 @@ final class AudioController: ObservableObject {
   func refreshMIDI() {
     do {
       guard let bridge else { return }
-      midiSources = try Self.decoder.decode(
-        [MIDISourceInfo].self, from: bridge.request(.midiDevices))
+      midiSources = try bridge.send(MIDIDevicesRequest())
     } catch { report(error) }
   }
 
   func updateMIDI(source: Int32, channel: UInt32) {
     do {
       guard let bridge else { throw AmpError.message("Audio backend is unavailable.") }
-      _ = try bridge.request(.midi, ["source": source, "channel": channel, "slot": "specialFX"])
+      _ = try bridge.send(MIDIRequest(source: source, channel: channel, slot: "specialFX"))
       do { try mappingInput.connect(source) } catch {
-        _ = try? bridge.request(
-          .midi, ["source": midiSource, "channel": midiChannel, "slot": "specialFX"])
+        _ = try? bridge.send(
+          MIDIRequest(source: midiSource, channel: midiChannel, slot: "specialFX"))
         try? mappingInput.connect(midiSource)
         throw error
       }
@@ -988,7 +1007,7 @@ final class AudioController: ObservableObject {
   func panicMIDI() {
     _ = try? mappingInput.drain()
     mappingCoordinator.releaseGates()
-    do { _ = try bridge?.request(.midiPanic) } catch {
+    do { _ = try bridge?.send(MIDIPanicRequest()) } catch {
       report(error)
     }
   }
@@ -1012,17 +1031,19 @@ final class AudioController: ObservableObject {
   // MARK: Presets
 
   /// Everything a preset keeps of the rig as it is shown and processes now.
-  func captureRig() throws -> RigSnapshot { try stager.captureRig(globals: globals) }
+  func captureRig() throws -> RigSnapshot {
+    try Signposts.interval("Capture rig") { try stager.captureRig(globals: globals) }
+  }
 
   /// Resolves and validates `rig` without changing anything. Installed modules the preset does
   /// not mention take their default settings.
   func stageRig(_ rig: RigSnapshot) throws -> RigStager.StagedRig {
-    try stager.stageRig(rig, globals: globals)
+    try Signposts.interval("Stage rig") { try stager.stageRig(rig, globals: globals) }
   }
 
   /// Loads `rig` as one change; `RigStager.applyRig` describes the commit and rollback.
   @discardableResult
   func applyRig(_ rig: RigSnapshot) throws -> [String] {
-    try stager.applyRig(rig, globals: globals)
+    try Signposts.interval("Apply rig") { try stager.applyRig(rig, globals: globals) }
   }
 }

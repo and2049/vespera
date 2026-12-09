@@ -26,8 +26,12 @@ private final class TakeFixture {
           saveFolders.append(folder)
           return nil
         }),
-      request: { [unowned self] request in try reply(to: request) },
-      isAudioRunning: { true }, configuration: { ["globals": [String: Any]()] }, bpm: { 111 },
+      bridge: { [unowned self] in self }, isAudioRunning: { true },
+      configuration: {
+        RigConfiguration(
+          amp: nil, cabinet: [], eq: [], specialFX: [], preFX: [], postFX: [],
+          globals: GlobalControlSettings())
+      }, bpm: { 111 },
       blockSize: { 256 }, report: { [unowned self] in errors.append($0.localizedDescription) },
       notify: { _ in }, now: { [unowned self] in date })
   }
@@ -65,6 +69,12 @@ private final class TakeFixture {
       URL(fileURLWithPath: start["path"] as! String),
       (start["processedPath"] as? String).map(URL.init(fileURLWithPath:))
     )
+  }
+}
+
+extension TakeFixture: BridgeSender {
+  func send<Request: BridgeRequest>(_ request: Request) throws -> Request.Reply {
+    try JSONDecoder().decode(Request.Reply.self, from: reply(to: wireRequest(request)))
   }
 }
 

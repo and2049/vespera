@@ -293,7 +293,9 @@ void test_prepare_failure_leaves_active_graph() {
   CHECK(session.close() == CloseResult::closed);
 }
 
-void test_latency_must_match() {
+// A replacement may change the graph latency. The reported latency describes the old graph until
+// the replacement is retired, and the two graphs are mixed without aligning them.
+void test_latency_change_is_adopted_at_retirement() {
   AudioSession session;
   session.graph().add_module(probe_module);
   probe->latency_frames[0] = 5;
@@ -301,27 +303,159 @@ void test_latency_must_match() {
   CHECK(session.stream_info().graph_latency_frames == 5);
   session.start();
 
-  CHECK(throws<std::invalid_argument>(
-      [&] { session.request_graph_replacement(std::make_unique<Graph>(), 16); }));
-  auto mismatched = std::make_unique<Graph>();
-  mismatched->add_module(probe_module);
+  auto longer = std::make_unique<Graph>();
+  longer->add_module(probe_module);
   probe->latency_frames[1] = 6;
-  CHECK(throws<std::invalid_argument>(
-      [&] { session.request_graph_replacement(std::move(mismatched), 16); }));
-  CHECK(probe_ops(PROBE_OP_PREPARE, 1) == 1 && probe_ops(PROBE_OP_RELEASE, 1) == 1);
-  CHECK(probe_ops(PROBE_OP_DESTROY, 1) == 1);
-  CHECK(session.graph_transition_state() == GraphTransitionState::idle);
-
-  auto matching = std::make_unique<Graph>();
-  matching->add_module(probe_module);
-  probe->latency_frames[2] = 5;
-  session.request_graph_replacement(std::move(matching), 16);
+  session.request_graph_replacement(std::move(longer), 48);
+  CHECK(session.stream_info().graph_latency_frames == 5);
   Buffers buffers(32);
   CHECK(buffers.run(32, 0) == AE_PROCESS_OK);
-  CHECK(session.poll().transition.committed == 1);
+  CHECK(gained(buffers, 32, 1.0f));
+  CHECK(session.poll().transition.state == GraphTransitionState::crossfading);
   CHECK(session.stream_info().graph_latency_frames == 5);
+  CHECK(buffers.run(16, 32) == AE_PROCESS_OK);
+  CHECK(gained(buffers, 16, 1.0f));
+  CHECK(session.graph_transition_state() == GraphTransitionState::awaiting_retirement);
+  CHECK(session.stream_info().graph_latency_frames == 5);
+  CHECK(session.poll().transition.committed == 1);
+  CHECK(session.stream_info().graph_latency_frames == 6);
+  CHECK(probe_ops(PROBE_OP_DESTROY, 0) == 1);
+
+  session.request_graph_replacement(std::make_unique<Graph>(), 16);
+  CHECK(buffers.run(16, 48) == AE_PROCESS_OK);
+  CHECK(session.stream_info().graph_latency_frames == 6);
+  CHECK(session.poll().transition.committed == 2);
+  CHECK(session.stream_info().graph_latency_frames == 0);
+  CHECK(probe->live_instances == 0);
+
+  auto shorter = std::make_unique<Graph>();
+  shorter->add_module(probe_module);
+  probe->latency_frames[2] = 3;
+  session.request_graph_replacement(std::move(shorter), 16);
+  CHECK(buffers.run(8, 64) == AE_PROCESS_OK);
+  CHECK(session.stream_info().graph_latency_frames == 0);
+  session.stop();
+  CHECK(session.stream_info().graph_latency_frames == 3);
   CHECK(session.close() == CloseResult::closed);
   session.graph().remove_module(session.nodes()[0].instance_id);
+}
+
+// A staged replacement crossfades a graph prepared elsewhere, applies its settings in the block
+// that adopts it, and hands the old graph back instead of releasing it.
+void test_staged_replacement_applies_settings_and_hands_back() {
+  AudioSession session;
+  session.graph().add_module(probe_module);
+  probe->latency_frames[0] = 4;
+  vespera::StreamConfig stream = config();
+  stream.tempo.bpm = 120;
+  session.prepare(stream);
+  session.start();
+  Buffers buffers(256);
+  CHECK(buffers.run(64, 0) == AE_PROCESS_OK);
+  const double beat = session.beat_position();
+  CHECK(std::fabs(beat - 64 * 120.0 / 60 / 48000) < 1e-12);
+
+  auto candidate = gain_graph(2.0f);
+  candidate->prepare({48000.0, 256, 2});
+  const uint64_t prepares = probe->op_count;
+  auto staged = session.stage_graph(std::move(candidate));
+  vespera::CoreIoSettings core;
+  core.output_gain_db = -6.0f;
+  vespera::TempoSettings tempo;
+  tempo.bpm = 90;
+  vespera::TempoSettings invalid_tempo;
+  invalid_tempo.bpm = 1;
+  vespera::CoreIoSettings transposed;
+  transposed.transpose_semitones = 2;
+  CHECK(throws<std::invalid_argument>(
+      [&] { session.request_staged_replacement(staged, 64, core, invalid_tempo); }));
+  CHECK(throws<std::invalid_argument>(
+      [&] { session.request_staged_replacement(staged, 64, transposed, tempo); }));
+  CHECK(throws<std::invalid_argument>(
+      [&] { session.request_staged_replacement(staged, 0, core, tempo); }));
+  CHECK(static_cast<bool>(staged) &&
+        session.graph_transition_state() == GraphTransitionState::idle);
+
+  session.request_staged_replacement(staged, 64, core, tempo);
+  CHECK(!staged);
+  CHECK(session.graph_transition_state() == GraphTransitionState::queued);
+  CHECK(session.core_io_settings().output_gain_db == 0.0f);
+  CHECK(throws<std::logic_error>([&] { session.set_core_io_settings(core); }));
+  CHECK(throws<std::logic_error>([&] { session.set_tempo_settings(tempo); }));
+  CHECK(throws<std::logic_error>([&] {
+    auto another = session.stage_graph([] {
+      auto graph = gain_graph(3.0f);
+      graph->prepare({48000.0, 256, 2});
+      return graph;
+    }());
+    session.request_staged_replacement(another, 64, core, tempo);
+  }));
+
+  counting_allocations.store(true);
+  allocation_count.store(0);
+  deallocation_count.store(0);
+  const bool adopted = buffers.run(32, 64) == AE_PROCESS_OK;
+  const double adopted_beat = session.beat_position();
+  const bool faded = buffers.run(32, 96) == AE_PROCESS_OK;
+  counting_allocations.store(false);
+  CHECK(adopted && faded);
+  CHECK(allocation_count.load() == 0 && deallocation_count.load() == 0);
+  CHECK(std::fabs(adopted_beat - (beat + 32 * 90.0 / 60 / 48000)) < 1e-12);
+  CHECK(session.graph_transition_state() == GraphTransitionState::awaiting_retirement);
+  CHECK(session.stream_info().graph_latency_frames == 4);
+  CHECK(session.poll().transition.committed == 1);
+  CHECK(session.stream_info().graph_latency_frames == 0);
+  CHECK(session.core_io_settings().output_gain_db == -6.0f);
+  session.set_tempo_settings(tempo);
+
+  CHECK(probe->op_count == prepares);
+  CHECK(probe->live_instances == 1);
+  CHECK(probe_ops(PROBE_OP_RELEASE, 0) == 0 && probe_ops(PROBE_OP_DESTROY, 0) == 0);
+  auto retired = session.take_retired_graph();
+  CHECK(retired != nullptr && retired->nodes().size() == 1);
+  CHECK(session.take_retired_graph() == nullptr);
+  retired.reset();
+  CHECK(probe->live_instances == 0);
+
+  for (uint64_t position = 128; position < 128 + 2048; position += 256) {
+    CHECK(buffers.run(256, position) == AE_PROCESS_OK);
+  }
+  const float halved = buffers.input[255] * 2.0f * std::pow(10.0f, -6.0f / 20.0f);
+  CHECK(std::fabs(buffers.left[255] - halved) < 1e-6f);
+  CHECK(session.close() == CloseResult::closed);
+}
+
+// A staged replacement the callback never adopted is cancelled by close() and handed back
+// without its settings having been applied.
+void test_staged_replacement_cancelled_before_adoption_is_handed_back() {
+  AudioSession session;
+  session.graph().add_module(gain_module);
+  session.prepare(config());
+  CHECK(throws<std::logic_error>([&] {
+    auto staged = session.stage_graph([] {
+      auto graph = gain_graph(2.0f);
+      graph->prepare({48000.0, 256, 2});
+      return graph;
+    }());
+    session.request_staged_replacement(staged, 8, {}, {});
+  }));
+  session.start();
+  auto candidate = std::make_unique<Graph>();
+  candidate->add_module(probe_module);
+  candidate->prepare({48000.0, 256, 2});
+  auto staged = session.stage_graph(std::move(candidate));
+  vespera::CoreIoSettings core;
+  core.output_gain_db = -12.0f;
+  session.request_staged_replacement(staged, 32, core, {});
+  CHECK(session.close() == CloseResult::closed);
+  CHECK(session.poll().transition.cancelled == 1);
+  CHECK(session.core_io_settings().output_gain_db == 0.0f);
+  CHECK(probe->live_instances == 1);
+  CHECK(probe_ops(PROBE_OP_RELEASE, 0) == 0 && probe_ops(PROBE_OP_DESTROY, 0) == 0);
+  auto retired = session.take_retired_graph();
+  CHECK(retired != nullptr && retired->nodes().size() == 1);
+  retired.reset();
+  CHECK(probe->live_instances == 0);
 }
 
 void test_empty_replacement_is_dry_bypass() {
@@ -665,7 +799,11 @@ int main(int argc, char **argv) {
            test_discontinuity_and_automation_during_fade},
           {"rejections_leave_active_graph", test_rejections_leave_active_graph},
           {"prepare_failure_leaves_active_graph", test_prepare_failure_leaves_active_graph},
-          {"latency_must_match", test_latency_must_match},
+          {"latency_change_is_adopted_at_retirement", test_latency_change_is_adopted_at_retirement},
+          {"staged_replacement_applies_settings_and_hands_back",
+           test_staged_replacement_applies_settings_and_hands_back},
+          {"staged_replacement_cancelled_before_adoption_is_handed_back",
+           test_staged_replacement_cancelled_before_adoption_is_handed_back},
           {"empty_replacement_is_dry_bypass", test_empty_replacement_is_dry_bypass},
           {"variable_blocks_are_sample_continuous", test_variable_blocks_are_sample_continuous},
           {"silent_output_still_fades_and_retires", test_silent_output_still_fades_and_retires},

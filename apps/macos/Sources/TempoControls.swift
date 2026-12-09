@@ -13,7 +13,7 @@ struct TempoSettings: Codable, Equatable {
 
 struct TempoControls: View {
   @ObservedObject var audio: AudioController
-  private enum Panel { case tempo, midi }
+  private enum Panel { case tempo, midi, tuner }
   @State private var panel: Panel?
   @State private var editing = false
   @State private var draft = ""
@@ -43,6 +43,10 @@ struct TempoControls: View {
       VStack(alignment: .trailing, spacing: 8) {
         if panel == .tempo { options }
         if panel == .midi { MIDIControls(audio: audio, dismiss: { panel = nil }) }
+        if panel == .tuner {
+          TunerPanel(
+            tuner: audio.tuner, audioRunning: audio.state == .running, dismiss: { panel = nil })
+        }
         pill
       }
     }
@@ -52,6 +56,14 @@ struct TempoControls: View {
         panel = nil
       }
     }
+    .onChange(of: panel) { previous, current in
+      if current == .tuner {
+        audio.tuner.open()
+      } else if previous == .tuner {
+        audio.tuner.close()
+      }
+    }
+    .onDisappear { audio.tuner.close() }
   }
 
   private let metrics = UISize.compact.metrics
@@ -115,6 +127,16 @@ struct TempoControls: View {
           .font(Theme.disclosureChevronFont(metrics)).foregroundStyle(Theme.label)
       }
       .accessibilityLabel("Tempo options")
+      ControlPillDivider(metrics: metrics)
+      Button {
+        panel = panel == .tuner ? nil : .tuner
+      } label: {
+        Image(systemName: "tuningfork").font(Theme.iconFont(metrics, grow: 1, weight: .regular))
+          .foregroundStyle(panel == .tuner ? Theme.primary : Theme.secondary)
+      }
+      .help(panel == .tuner ? "Close tuner" : "Open tuner")
+      .accessibilityLabel("Tuner")
+      .accessibilityValue(panel == .tuner ? "Open" : "Closed")
     }
     .controlPill(metrics)
   }

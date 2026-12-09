@@ -293,7 +293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     settingsItem.target = self
     appMenu.addItem(settingsItem)
     let updatesItem = NSMenuItem(
-      title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
+      title: "Check for Updates", action: #selector(checkForUpdates), keyEquivalent: "")
     updatesItem.target = self
     appMenu.addItem(updatesItem)
     appMenu.addItem(

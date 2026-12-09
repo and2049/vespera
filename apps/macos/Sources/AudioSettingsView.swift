@@ -103,7 +103,7 @@ struct AudioSettingsView: View {
       }.frame(maxWidth: .infinity)
       HStack {
         Spacer()
-        Button("Check for Updates…", action: updates.checkForUpdates)
+        Button("Check for Updates", action: updates.checkForUpdates)
           .buttonStyle(SettingsButtonStyle())
           .disabled(updates.state != .ready)
       }.frame(maxWidth: .infinity)
@@ -135,6 +135,9 @@ struct AudioSettingsView: View {
       set: { if let number = UInt32($0) { value.wrappedValue = number } })
   }
 
+  /// Channels listed without scrolling.
+  private static let channelRows: CGFloat = 4
+
   private func channels(_ channels: [AudioChannelInfo], selection: Binding<[UInt32]>) -> some View {
     ScrollView {
       VStack(alignment: .leading, spacing: metrics.horizontal_padding) {
@@ -160,8 +163,12 @@ struct AudioSettingsView: View {
         }
       }.frame(maxWidth: .infinity, alignment: .leading).padding(metrics.horizontal_padding)
     }
-    .frame(height: 125)
-    .background(Theme.inset, in: RoundedRectangle(cornerRadius: metrics.corner_radius))
+    .frame(
+      height: Self.channelRows * (metrics.checkbox_size + metrics.horizontal_padding)
+        + metrics.horizontal_padding
+    )
+    .background(Theme.inset)
+    .clipShape(RoundedRectangle(cornerRadius: metrics.corner_radius))
   }
 
   private func normalizeFormat() {

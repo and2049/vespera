@@ -61,6 +61,8 @@ ae_process_result invoke(const float *const *inputs, uint32_t input_channels, fl
   block.configuration_generation = state.configuration_generation;
   block.run_generation = state.run_generation;
   block.frame_position = frame_position;
+  state.next_frame_position = frame_position + frames;
+  state.invoked_frames += frames;
   const ae_process_result result = state.process(state.user, &block);
   if (result != AE_PROCESS_OK) {
     silence();
@@ -70,6 +72,25 @@ ae_process_result invoke(const float *const *inputs, uint32_t input_channels, fl
     state.state = AE_STREAM_STATE_RECOVERY_REQUIRED;
   }
   return result;
+}
+
+ae_process_result invoke_silence(uint32_t frames) {
+  if (state.process == nullptr) {
+    return AE_PROCESS_FAILED;
+  }
+  const uint32_t input_count = state.negotiated_input_count != 0
+                                   ? state.negotiated_input_count
+                                   : static_cast<uint32_t>(state.requested_inputs.size());
+  const auto output_count = static_cast<uint32_t>(state.requested_outputs.size());
+  const std::vector<float> silent(frames, 0.0f);
+  std::vector<std::vector<float>> written(output_count, std::vector<float>(frames));
+  std::vector<const float *> inputs(input_count, silent.data());
+  std::vector<float *> outputs;
+  for (auto &channel : written) {
+    outputs.push_back(channel.data());
+  }
+  return invoke(inputs.data(), input_count, outputs.data(), output_count, frames,
+                state.next_frame_position);
 }
 
 }
@@ -269,6 +290,7 @@ ae_result ae_stream_get_channel(const ae_stream *stream, ae_direction direction,
 }
 
 ae_result ae_stream_start(ae_stream *, ae_process_fn process, void *user) {
+  ++state.start_calls;
   if (state.state != AE_STREAM_STATE_READY || state.fault_flags != 0) {
     return AE_ERROR_INVALID_STATE;
   }

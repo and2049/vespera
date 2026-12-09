@@ -172,14 +172,14 @@ struct CabinetPanelView: View {
     static let knobWidth: CGFloat = 72
     static let knobDiameter: CGFloat = 66
     static let captionOffset: CGFloat = 96
-    static let separators: [CGFloat] = [342, 500]
-    static let roomSwitchY: CGFloat = 350
-    static let roomKnobY: CGFloat = 384
+    static let separators: [CGFloat] = [352, 511]
+    static let roomSwitchY: CGFloat = 358
+    static let roomKnobY: CGFloat = 392
     /// With a room distance selector the room level knob moves to the first knob column and the
     /// selector fills the rest of the row, level with the knob's centre.
     static let roomDistanceX: CGFloat = 86
     static let roomDistanceWidth: CGFloat = 86
-    static let phaseY: CGFloat = 512
+    static let phaseY: CGFloat = 521
     static let phaseSize = CGSize(width: 92, height: 28)
   }
 

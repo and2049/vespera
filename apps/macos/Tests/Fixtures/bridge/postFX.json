@@ -1,0 +1,26 @@
+{
+  "modules": [
+    {
+      "binary": "/Library/Audio/Plug-Ins/vespera/Post FX/delay.vespera/delay.so",
+      "module": "org.example.delay",
+      "parameters": [
+        {
+          "id": 1,
+          "value": 1
+        },
+        {
+          "id": 2,
+          "value": 0.375
+        }
+      ],
+      "resources": "/Library/Audio/Plug-Ins/vespera/Post FX/delay.vespera",
+      "slot": "post-fx.0",
+      "state": {
+        "data": "0a0b",
+        "schema": 1
+      },
+      "version": "1.0.0"
+    }
+  ],
+  "op": "postFX"
+}

@@ -88,6 +88,9 @@ int main(int argc, char **argv) {
       Json result;
       eventually([&] {
         result = status();
+        if (render_crossfade_block(result)) {
+          return false;
+        }
         const auto &candidate = result.at("candidate");
         if (candidate.at("state") == "failed") {
           throw std::runtime_error(candidate.at("error").get<std::string>());
@@ -137,10 +140,11 @@ int main(int argc, char **argv) {
     };
     std::array<float, 128> in{}, left{}, right{};
     in.fill(input);
-    uint64_t frame = 0;
+    // Continues the timeline of the blocks rendered while a rig fades in, so MIDI and live edits
+    // after a switch are not dropped as belonging to a broken timeline.
     auto block = [&] {
-      check(fake_ae::invoke(in.data(), left.data(), right.data(), 128, frame) == AE_PROCESS_OK);
-      frame += 128;
+      check(fake_ae::invoke(in.data(), left.data(), right.data(), 128,
+                            fake_ae::control().next_frame_position) == AE_PROCESS_OK);
       return left.back();
     };
     auto total_prepares = [&] {
@@ -216,7 +220,8 @@ int main(int argc, char **argv) {
     near(block(), post_output(0));
     check(generation(status()) == generation(mixed) && total_prepares() == count);
 
-    // No status poll between edits: only the final desired graph can be adopted.
+    // No status poll between edits: only the final desired graph can be adopted, faded in while
+    // the stream keeps running.
     const auto stops = fake_ae::control().stop_calls;
     param(selector, 0);
     param(mix, .636f);
@@ -224,7 +229,7 @@ int main(int argc, char **argv) {
     near(block(), post_output(0));
     auto superseded = settle();
     check(generation(superseded) >= generation(mixed) + 3);
-    check(fake_ae::control().stop_calls == stops + 1);
+    check(fake_ae::control().stop_calls == stops);
     check(superseded.at("latencyFrames") == base_latency);
     check_midi_setting(superseded);
     near(block(), post_output(0));
@@ -237,10 +242,12 @@ int main(int argc, char **argv) {
     check_notes(post_output(.64f));
 #endif
 
+    // A restart on the same stream resets the beat, so it stops, swaps and starts the stream; a
+    // start that fails there restores the previous graph.
     const auto eligible = Json::array({branch_description(1, .64f), serial_post});
     fake_ae::control().start_failures = 1;
     const auto different = Json::array({branch_description(1, .1f), serial_post});
-    auto failure = send({{"op", "specialFX"}, {"modules", different}});
+    auto failure = send({{"op", "start"}, {"configuration", configured(different)}});
     eventually([&] {
       failure = status();
       return failure.at("candidate").at("state") == "failed";

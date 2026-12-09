@@ -38,7 +38,7 @@ final class LoadedModule: Identifiable {
   /// The parameter whose value chooses the route.
   let routeSelector: UInt32?
   /// The module's routes as its audio descriptions carry them, unresolved.
-  let routeDescription: [String: Any]
+  let routeDescription: SpecialFXRouteDescription
   /// The amp package's own EQ processor, loaded with the amp and keeping its own control state.
   let equalizer: LoadedModule?
   private let library: UnsafeMutableRawPointer
@@ -531,49 +531,40 @@ final class LoadedModule: Identifiable {
     }
   }
 
-  func audioDescription() throws -> [String: Any] {
+  func audioDescription() throws -> ModuleDescription {
     guard let descriptors = api.pointee.parameters else {
       throw AmpError.message("Missing amp parameters")
     }
     let parameters = try UnsafeBufferPointer(
       start: descriptors, count: Int(api.pointee.parameter_count)
     )
-    .map { ["id": $0.id, "value": try value($0.id)] as [String: Any] }
-    var description: [String: Any] = [
-      "binary": binaryURL.path, "module": id, "version": version, "parameters": parameters,
-      "resources": resourceDirectory.path,
-    ]
-    if let stateAPI {
-      description["state"] = Self.stateDescription(
-        ModuleStateSnapshot(schemaVersion: stateAPI.pointee.schema_version, data: try saveState()))
-    }
-    if !files.isEmpty { description["files"] = try fileDescriptions(files) }
-    return description
+    .map { ModuleDescription.Parameter(id: $0.id, value: try value($0.id)) }
+    return ModuleDescription(
+      binary: binaryURL.path, module: id, version: version, parameters: parameters,
+      resources: resourceDirectory.path,
+      state: try stateAPI.map {
+        Self.stateDescription(
+          ModuleStateSnapshot(schemaVersion: $0.pointee.schema_version, data: try saveState()))
+      },
+      files: files.isEmpty ? nil : try fileDescriptions(files))
   }
 
   /// The audio description of this module with `staged` settings in place of its own.
-  func audioDescription(_ staged: StagedModuleSettings) throws -> [String: Any] {
-    var description: [String: Any] = [
-      "binary": binaryURL.path, "module": id, "version": version,
-      "parameters": staged.parameters.map { ["id": $0.id, "value": $0.value] as [String: Any] },
-      "resources": resourceDirectory.path,
-    ]
-    if let state = staged.state { description["state"] = Self.stateDescription(state) }
-    if let files = staged.files, !files.isEmpty {
-      description["files"] = try fileDescriptions(files)
-    }
-    return description
+  func audioDescription(_ staged: StagedModuleSettings) throws -> ModuleDescription {
+    ModuleDescription(
+      binary: binaryURL.path, module: id, version: version,
+      parameters: staged.parameters.map { ModuleDescription.Parameter(id: $0.id, value: $0.value) },
+      resources: resourceDirectory.path, state: staged.state.map(Self.stateDescription),
+      files: try staged.files.flatMap { $0.isEmpty ? nil : try fileDescriptions($0) })
   }
 
-  private func fileDescriptions(_ files: [ModuleFileReference]) throws -> [[String: Any]] {
+  private func fileDescriptions(_ files: [ModuleFileReference]) throws -> [ModuleDescription.File] {
     try files.map { file in
       try file.validate()
       let path = try? FileLibrary.resolvedPath(file, resources: resourceDirectory)
-      return [
-        "slot": file.slot, "path": path?.path ?? "", "state": path == nil ? "missing" : "present",
-        "name": file.name,
-        "bytes": file.bytes, "sha256": file.sha256,
-      ]
+      return ModuleDescription.File(
+        slot: file.slot, path: path?.path ?? "", state: path == nil ? "missing" : "present",
+        name: file.name, bytes: file.bytes, sha256: file.sha256)
     }
   }
 
@@ -642,7 +633,7 @@ final class LoadedModule: Identifiable {
     return task
   }
 
-  private static func stateDescription(_ state: ModuleStateSnapshot) -> [String: Any] {
+  private static func stateDescription(_ state: ModuleStateSnapshot) -> ModuleDescription.State {
     let digits = Array("0123456789abcdef".utf8)
     var hex = [UInt8]()
     hex.reserveCapacity(state.data.count * 2)
@@ -650,7 +641,8 @@ final class LoadedModule: Identifiable {
       hex.append(digits[Int(byte >> 4)])
       hex.append(digits[Int(byte & 15)])
     }
-    return ["schema": state.schemaVersion, "data": String(decoding: hex, as: UTF8.self)]
+    return ModuleDescription.State(
+      schema: state.schemaVersion, data: String(decoding: hex, as: UTF8.self))
   }
 
   func saveState() throws -> Data { try saveState(of: instance) }

@@ -204,7 +204,8 @@ struct ChannelMeter {
 // Levels accumulated over one read_meters() interval. Input meters describe the physical inputs
 // in StreamInfo::physical_inputs order, before the graph; output meters describe the stereo pair
 // the graph presents after core output gain and doubler, including any crossfade, before
-// output-mode silencing. Unused channels and blocks that were never delivered read as zero.
+// output-mode silencing and the live output mute. Unused channels and blocks that were never
+// delivered read as zero.
 struct MeterReading {
   uint32_t input_channels = 0;
   uint64_t input_frames = 0;
@@ -212,6 +213,32 @@ struct MeterReading {
   uint64_t output_frames = 0;
   std::array<ChannelMeter, 2> inputs{};
   std::array<ChannelMeter, 2> outputs{};
+};
+
+// Whether the callback copies the raw device input for tuning analysis.
+enum class TunerTap { off, on };
+
+// What the live mute asks of the audio that reaches the device.
+enum class OutputMute { audible, muted };
+
+// Length of the linear ramp with which a live mute fades the device output out and back in.
+inline constexpr double output_mute_ramp_seconds = 0.01;
+
+// Seconds of input the tuner tap holds for its reader.
+inline constexpr double tuner_buffer_seconds = 0.5;
+
+struct TunerRead {
+  // Frames written to each captured channel's destination.
+  size_t frames = 0;
+  // Captured channels: the stream's input channel count, or zero without a prepared stream.
+  uint32_t channels = 0;
+  uint32_t sample_rate = 0;
+  // The frames do not continue the previous read's: the tap was enabled, the stream was prepared
+  // or restarted or broke its timeline, the callback dropped audio because the reader fell
+  // behind, or this read skipped older audio that did not fit the destinations. A reader
+  // restarts its analysis; the frames returned are continuous among themselves. A discontinuity
+  // reported by a read that returns no frames is reported again by the next read that does.
+  bool discontinuity = false;
 };
 
 struct SessionStatus {
@@ -311,9 +338,11 @@ public:
   void set_parameter_value(NodeId instance_id, uint32_t parameter_id, float value);
 
   // Host-owned input/output conditioning. A running change is accepted at the next block
-  // boundary; at most one change may be pending. A new nonzero transpose requires the fixed
-  // latency policy chosen during prepare, so enabling it after a zero-transpose prepare requires
-  // stop/close/prepare. Updates never change the graph's module or parameter generation.
+  // boundary; at most one change may be pending, and none while a staged replacement carrying
+  // settings is queued (std::logic_error; retry once the callback has adopted it). A new nonzero
+  // transpose requires the fixed latency policy chosen during prepare, so enabling it after a
+  // zero-transpose prepare requires stop/close/prepare. Updates never change the graph's module
+  // or parameter generation.
   void set_core_io_settings(const CoreIoSettings &settings);
   CoreIoSettings core_io_settings() const noexcept { return core_io_settings_; }
 
@@ -340,11 +369,17 @@ public:
 
   // Replaces the running graph without stopping the stream. `candidate` must be an editing
   // graph; it is prepared here, on the control thread, at the session's negotiated rate, maximum
-  // block size and graph channel count, and must report the same latency as the active graph
-  // (latency compensation across a transition is not supported). Requires the running state,
-  // no replacement already in flight, and transition_frames in [1, max_transition_frames()].
-  // Any rejection or preparation failure throws, destroys the candidate and leaves the active
-  // graph, its metadata and parameter tokens untouched.
+  // block size and graph channel count. Requires the running state, no replacement already in
+  // flight, and transition_frames in [1, max_transition_frames()]. Any rejection or preparation
+  // failure throws, destroys the candidate and leaves the active graph, its metadata and
+  // parameter tokens untouched.
+  //
+  // The candidate may report a different latency from the active graph. Neither graph is delayed
+  // to align with the other: while crossfading the output mixes the two as they are, so material
+  // a latency difference apart overlaps for the length of the fade.
+  // StreamInfo::graph_latency_frames keeps describing the old graph until the replacement is
+  // retired (by poll(), or by a stop() or close() that commits it) and the new graph's from then
+  // on; a take started before then records the old graph's latency (see start_take).
   //
   // The callback adopts the candidate at its next block boundary; the candidate's first block is
   // flagged as a discontinuity. Both graphs then process the same live input while the output
@@ -392,12 +427,30 @@ public:
   StagedGraph stage_graph(std::unique_ptr<Graph> candidate) const;
   // Adopts a staged graph in the prepared state, with the stream open but stopped so processing
   // is quiescent, and returns the previous graph staged so it can be swapped back without
-  // allocating. Unlike request_graph_replacement this accepts a different latency:
-  // StreamInfo::graph_latency_frames reports the adopted graph's latency on return and the change
-  // takes effect when start() resumes the stream. Parameter tokens are invalidated and queued
-  // requests discarded. Throws std::logic_error, changing nothing, unless the session is
+  // allocating. StreamInfo::graph_latency_frames reports the adopted graph's latency on return
+  // and the change takes effect when start() resumes the stream. Parameter tokens are invalidated
+  // and queued requests discarded. Throws std::logic_error, changing nothing, unless the session is
   // prepared with no replacement in flight and `next` holds a graph; otherwise it cannot fail.
   StagedGraph swap_staged_graph(StagedGraph &&next);
+
+  // request_graph_replacement for a graph staged with stage_graph, together with the core IO and
+  // tempo settings that belong with it. The callback applies both settings at the start of the
+  // block in which it adopts the graph, after any update queued earlier, so they take effect for
+  // both graphs exactly when the crossfade begins; a replacement cancelled before adoption never
+  // applies them, and core_io_settings() reports them once the replacement is retired. Settings
+  // are validated as set_core_io_settings and set_tempo_settings validate them; any rejection
+  // throws and leaves `next`, the active graph and the settings untouched. On success `next` is
+  // emptied.
+  //
+  // The session never destroys the graphs of such a replacement: once retired, the old graph,
+  // or the candidate itself if a stop() or close() cancelled the replacement before the callback
+  // adopted it, is held for take_retired_graph() so the caller chooses where it is destroyed.
+  void request_staged_replacement(StagedGraph &next, uint32_t transition_frames,
+                                  const CoreIoSettings &core_io, const TempoSettings &tempo);
+  // The graph a staged replacement retired, released to the caller; empty when none is held.
+  // The session holds at most one: retiring another while one is held destroys the older one on
+  // the calling control thread.
+  std::unique_ptr<Graph> take_retired_graph() noexcept;
 
   void prepare(const StreamConfig &config);
   void start();
@@ -416,13 +469,41 @@ public:
   // Records the raw device input to a take (see TakeRecorder) at the negotiated rate and input
   // channel count, and with TakeOptions::processed_path also the stereo output before the
   // metronome and device channel mapping, whatever the output mode; the session supplies
-  // processed_latency_frames. Requires the running state. A take continues across stop() and
-  // start() while the stream stays open, counting the restart as a discontinuity, and ends when the
-  // session enters recovery_required or closes; close() finalizes it once the stream is quiescent.
+  // processed_latency_frames, the graph and core IO latency when the take starts. A live graph
+  // replacement neither interrupts a take nor counts as a discontinuity; if it changes the graph
+  // latency, processed audio after the crossfade is offset by the new latency while the take
+  // keeps reporting the latency it started with, and both files keep the same frame count.
+  // Requires the running state. A take continues across stop() and start() while the stream
+  // stays open, counting the restart as a discontinuity, and ends when the session enters
+  // recovery_required or closes; close() finalizes it once the stream is quiescent.
   void start_take(const TakeOptions &options);
   // Idempotent; a stopped stream finalizes at once, a running one at its next block boundary.
   void stop_take() noexcept;
   TakeStatus take_status() const;
+
+  // The tuner tap copies the raw device input of every block, at the same point and in the same
+  // form as the take (non-finite samples zeroed, before input gain, gate and transpose), into a
+  // ring the stream's prepare allocates, holding tuner_buffer_seconds of audio or at least two
+  // maximum blocks. Each configured input channel is kept separately. When the ring is full the
+  // callback drops the incoming block whole; the next read reports the discontinuity and resumes
+  // with the first block accepted after the drop, discarding the older audio. The setting belongs
+  // to the session: it may be changed in any state, takes effect at the next block or when a stream
+  // is prepared, and is kept across graph replacements, stop and start, close and every later
+  // prepare. While off the callback performs one atomic load.
+  void set_tuner_tap(TunerTap tap) noexcept;
+  TunerTap tuner_tap() const noexcept;
+  // Moves the newest available frames, at most as many as the smallest destination of a captured
+  // channel holds, into destinations[channel] and releases them; older frames that do not fit
+  // are discarded. Returns no frames while the tap is off or no stream is prepared or running.
+  // Control thread only; never blocks the callback.
+  TunerRead read_tuner_input(std::array<std::span<float>, 2> destinations) noexcept;
+
+  // A live mute of the device output that ramps linearly over output_mute_ramp_seconds, applied
+  // after the meters and the processed take, so neither changes, and including the metronome.
+  // Silent output stays silent. The setting belongs to the session like the tuner tap; a mute
+  // requested before a stream starts silences it from its first block.
+  void set_output_mute(OutputMute mute) noexcept;
+  OutputMute output_mute() const noexcept;
 
   SessionState state() const noexcept { return state_; }
   RecoveryReason recovery_reason() const noexcept { return recovery_; }
@@ -437,6 +518,11 @@ private:
   [[noreturn]] void fail(int32_t code, const char *operation) const;
   void release_prepared_resources() noexcept;
   bool replacement_in_flight() const noexcept;
+  bool replacement_settings_queued() const noexcept;
+  void check_replacement_request(const char *operation, uint32_t transition_frames) const;
+  void publish_replacement(std::unique_ptr<Graph> graph, MonoStereoAdapter &&adapter,
+                           std::vector<NodeMetadata> &&metadata, uint32_t transition_frames);
+  void release_replacement_graph(uint32_t slot) noexcept;
   void retire_replacement() noexcept;
   void settle_replacement() noexcept;
 
@@ -459,6 +545,13 @@ private:
   uint64_t incoming_generation_ = 0;
   std::vector<NodeMetadata> incoming_nodes_;
   uint32_t transition_frames_ = 0;
+  uint32_t incoming_latency_frames_ = 0;
+  CoreIoSettings incoming_core_io_settings_;
+  // Who destroys the graphs of the in-flight replacement: the session, or the caller through
+  // take_retired_graph().
+  enum class Retirement { destroy, hand_back };
+  Retirement retirement_ = Retirement::destroy;
+  std::unique_ptr<Graph> retired_graph_;
   uint64_t committed_transitions_ = 0;
   uint64_t cancelled_transitions_ = 0;
 };

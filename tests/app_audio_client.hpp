@@ -1,6 +1,8 @@
 #ifndef VESPERA_TEST_APP_AUDIO_CLIENT_HPP
 #define VESPERA_TEST_APP_AUDIO_CLIENT_HPP
 
+#include "fake_audio_engine.h"
+
 #include <nlohmann/json.hpp>
 #include <vespera/app_audio.h>
 
@@ -17,6 +19,18 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+// The fake engine delivers blocks only when a test invokes them, so a rig fading in on a running
+// stream progresses only while something renders. When the status `value` shows a fade in flight,
+// renders one silent block toward it and returns true.
+inline bool render_crossfade_block(const nlohmann::json &value) {
+  if (!value.is_object() || !value.contains("candidate") ||
+      !value.at("candidate").contains("crossfade")) {
+    return false;
+  }
+  fake_ae::invoke_silence(fake_ae::control().negotiated_frames);
+  return true;
+}
 
 inline nlohmann::json settled_audio_request(const vs_app_audio_api *api, void *instance,
                                             const nlohmann::json &request) {
@@ -40,6 +54,9 @@ inline nlohmann::json settled_audio_request(const vs_app_audio_api *api, void *i
     }
     const auto &candidate = value["candidate"];
     const auto state = candidate["state"].get<std::string>();
+    if (render_crossfade_block(value)) {
+      continue;
+    }
     if (state == "failed") {
       api->request(instance, R"({"op":"cancelCandidate","discard":true})");
       return {{"ok", false}, {"error", candidate["error"]}};
