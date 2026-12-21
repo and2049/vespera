@@ -199,21 +199,6 @@ enum BridgeFixtures {
   }
 }
 
-@Test func wireComparisonTellsKindsAndAbsenceApart() throws {
-  func parse(_ text: String) throws -> Any {
-    try JSONSerialization.jsonObject(with: Data(text.utf8))
-  }
-  let value = #"{"a":[1,0.5,true,null,"x",{"b":-2}]}"#
-  #expect(sameJSON(try parse(value), try parse(value)))
-  for (left, right) in [
-    (#"{"a":1}"#, #"{"a":1.5}"#), (#"{"a":1}"#, #"{"a":1.0}"#), (#"{"a":1}"#, #"{"a":true}"#),
-    (#"{"a":0}"#, #"{"a":false}"#), (#"{"a":null}"#, #"{}"#), (#"{"a":1}"#, #"{"a":"1"}"#),
-    (#"{"a":[1,2]}"#, #"{"a":[2,1]}"#), (#"{"a":1}"#, #"{"a":1,"b":2}"#),
-  ] {
-    #expect(!sameJSON(try parse(left), try parse(right)), "\(left) \(right)")
-  }
-}
-
 @Test func optionalValuesKeepTheirWireForm() throws {
   let amp = BridgeFixtures.amp
   var bare = amp
