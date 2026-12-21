@@ -728,6 +728,9 @@ struct AppAudio {
     node = invalid_node_id;
     pedal_nodes.clear();
     pedal_order.clear();
+    // The session knows only the devices present at its last refresh, while the device list the
+    // user chose from comes from the inspector's.
+    session.refresh_devices();
     session.prepare(config);
     apply_tuner();
     module_statuses_stale = true;

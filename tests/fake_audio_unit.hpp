@@ -48,6 +48,10 @@ struct Behaviour {
   std::atomic<bool> drift_to_nan{false};
   // Reading the active parameter fails once the startup work has run.
   std::atomic<bool> unreadable_after_startup{false};
+  // Every instance renders `non_finite_value` at this frame of each block's last channel; none
+  // when negative. Read at render time.
+  std::atomic<int> non_finite_frame{-1};
+  std::atomic<float> non_finite_value{0};
 };
 
 inline constexpr float active_default = 1.0f;

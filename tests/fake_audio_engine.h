@@ -25,6 +25,9 @@ struct Control {
   int start_failures = 0;
   int close_failures = 0;
   uint32_t fault_flags = 0;
+  // Incremented when the requested devices arrive. As upstream, a context knows only the devices
+  // present at its creation or last refresh, and opening an unknown device is not found.
+  uint64_t device_changes = 0;
 
   ae_stream_request last_request{};
   std::string requested_input_device;

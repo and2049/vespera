@@ -450,6 +450,8 @@ int main(int argc, char **argv) {
     Json config{{"audio", bridge_test::fake_audio(Json::array({2}), Json::array({3, 0}))},
                 {"globals", Json::object()},
                 {"amp", {{"binary", argv[1]}, {"parameters", {{{"id", 1}, {"value", 2.0}}}}}}};
+    // The devices arrive after the bridge was created.
+    ++fake_ae::control().device_changes;
     check(send({{"op", "start"}, {"configuration", config}}).at("ok"));
     check(fake_ae::control().requested_input_device == "input-device");
     check(fake_ae::control().requested_output_device == "output-device");

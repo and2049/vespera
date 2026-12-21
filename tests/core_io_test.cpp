@@ -772,6 +772,95 @@ void test_segmentation_invariance() {
   CHECK(reference == run(split_at_change(uniform_blocks(x.size(), 1))));
 }
 
+// Runs each block with every output run starting one frame below its input run. Each frame's
+// inputs are read before its outputs are written, so the result is that of separate buffers, but
+// the overlap rules out processing a channel at a time.
+Channels run_overlapped(CoreIoProcessor &processor, const Channels &input, uint32_t output_channels,
+                        const std::vector<uint32_t> &blocks, const BlockHook &before,
+                        bool input_stage) {
+  const auto input_channels = static_cast<uint32_t>(input.size());
+  Channels output(output_channels, Signal(input[0].size(), 0.0f));
+  Channels scratch(2, Signal(capacity + 1, 0.0f));
+  std::size_t offset = 0;
+  for (uint32_t frames : blocks) {
+    before(offset);
+    const float *in[2] = {};
+    float *out[2] = {};
+    for (uint32_t c = 0; c < output_channels; ++c) {
+      out[c] = scratch[c].data();
+    }
+    for (uint32_t c = 0; c < input_channels; ++c) {
+      std::copy_n(input[c].begin() + static_cast<std::ptrdiff_t>(offset), frames,
+                  scratch[c].begin() + 1);
+      in[c] = scratch[c].data() + 1;
+    }
+    CHECK(input_stage ? processor.process_input(in, out, input_channels, frames)
+                      : processor.process_output(in, input_channels, out, output_channels, frames));
+    for (uint32_t c = 0; c < output_channels; ++c) {
+      std::copy_n(scratch[c].begin(), frames,
+                  output[c].begin() + static_cast<std::ptrdiff_t>(offset));
+    }
+    offset += frames;
+  }
+  return output;
+}
+
+void test_blockwise_paths_match_frame_order() {
+  const std::size_t frames = 90000;
+  Signal x = noise(frames, 21, 0.4f);
+  std::fill(x.begin() + 12000, x.begin() + 20000, 0.0f);
+  // Quiet from well before the gate is next switched on at 45000, so how soon it then closes
+  // depends on the envelope followed while it was off.
+  for (std::size_t n = 37500; n < 54000; ++n) {
+    x[n] *= 2.5e-5f;
+  }
+  x[777] = std::numeric_limits<float>::quiet_NaN();
+  x[21001] = std::numeric_limits<float>::infinity();
+  x[21002] = std::numeric_limits<float>::denorm_min();
+  Signal z = sine(210.0, 0.25, frames);
+  z[61000] = -std::numeric_limits<float>::infinity();
+  // Gate, gains and doubler each switch on, change and switch off again between blocks.
+  const std::vector<CoreIoSettings> sequence = {
+      {0.0f, 0.0f, false, -80.0f, 0.0f, false, 6.0f},
+      {0.0f, 0.0f, true, -30.0f, 0.0f, true, 6.0f},
+      {4.0f, -3.0f, true, -30.0f, 0.0f, true, 19.0f},
+      {4.0f, -3.0f, false, -30.0f, 0.0f, true, 2.5f},
+      {0.0f, 0.0f, false, -80.0f, 0.0f, false, 6.0f},
+      {-6.0f, 2.0f, true, -40.0f, 0.0f, true, 30.0f},
+  };
+  for (const uint32_t seed : {3u, 4u}) {
+    const std::vector<uint32_t> blocks = random_blocks(frames, seed);
+    for (const uint32_t input_channels : {1u, 2u}) {
+      for (const uint32_t output_channels : {1u, 2u}) {
+        if (input_channels > output_channels) {
+          continue;
+        }
+        Channels input = {x};
+        if (input_channels == 2) {
+          input.push_back(z);
+        }
+        CoreIoProcessor blockwise;
+        CoreIoProcessor framewise;
+        prepare(blockwise, sequence[0], TransposeLatency::none);
+        prepare(framewise, sequence[0], TransposeLatency::none);
+        const auto hook = [&](CoreIoProcessor &processor) {
+          return [&processor, &sequence, applied = std::size_t{0}](std::size_t at) mutable {
+            const std::size_t step = at / 9000;
+            if (step != applied) {
+              applied = step;
+              CHECK(processor.set_settings(sequence[step % sequence.size()]));
+            }
+          };
+        };
+        CHECK(run_input(blockwise, input, blocks, hook(blockwise)) ==
+              run_overlapped(framewise, input, input_channels, blocks, hook(framewise), true));
+        CHECK(run_output(blockwise, input, output_channels, blocks, hook(blockwise)) ==
+              run_overlapped(framewise, input, output_channels, blocks, hook(framewise), false));
+      }
+    }
+  }
+}
+
 void test_non_finite_input() {
   CoreIoSettings settings{0.0f, 0.0f, true, -60.0f, 5.0f, true, 6.0f};
   CoreIoProcessor a;
@@ -863,6 +952,7 @@ int main() {
           {"doubler", test_doubler},
           {"invalid_settings_leave_state", test_invalid_settings_leave_state},
           {"segmentation_invariance", test_segmentation_invariance},
+          {"blockwise_paths_match_frame_order", test_blockwise_paths_match_frame_order},
           {"non_finite_input", test_non_finite_input},
           {"layout_change_resets", test_layout_change_resets},
           {"no_allocations_after_prepare", test_no_allocations_after_prepare},

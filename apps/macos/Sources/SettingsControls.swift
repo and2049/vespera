@@ -3,29 +3,43 @@ import SwiftUI
 struct SettingsOption: Identifiable, Equatable {
   let id: String
   let title: String
-  /// Options sharing a group are reached through one expandable top-level menu row.
-  let group: String?
+  /// The groups the option sits in, outermost first. Options sharing a group are reached through
+  /// one expandable menu row; an option with no path is listed at the top level.
+  let path: [String]
   /// What accessibility reads for the option when `title` is an abbreviation.
   let accessibilityName: String?
   /// A disabled option is listed, and shown when it is the selection, but cannot be chosen.
   let enabled: Bool
 
   init(
-    id: String, title: String, group: String? = nil, accessibilityName: String? = nil,
-    enabled: Bool = true
+    id: String, title: String, group: String? = nil, path: [String] = [],
+    accessibilityName: String? = nil, enabled: Bool = true
   ) {
     self.id = id
     self.title = title
     self.accessibilityName = accessibilityName
     self.enabled = enabled
-    let group = group?.trimmingCharacters(in: .whitespacesAndNewlines)
-    self.group = group?.isEmpty == false ? group : nil
+    self.path = ((group.map { [$0] } ?? []) + path)
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
   }
+
+  /// The option's groups as one phrase, or nil at the top level.
+  var groupTitle: String? { path.isEmpty ? nil : path.joined(separator: " / ") }
 }
 
 enum SettingsMenuLevel: Equatable {
   case root
-  case group(String)
+  /// A group by its path, outermost first.
+  case group([String])
+
+  init(_ path: [String]) { self = path.isEmpty ? .root : .group(path) }
+
+  var path: [String] {
+    if case .group(let path) = self { return path }
+    return []
+  }
+
+  var parent: SettingsMenuLevel { SettingsMenuLevel(Array(path.dropLast())) }
 }
 
 enum SettingsMenuRow: Identifiable, Equatable {
@@ -48,46 +62,55 @@ enum SettingsMenuRow: Identifiable, Equatable {
   }
 }
 
+/// How a dropdown's menu shows grouped options.
+enum SettingsMenuStyle: Equatable {
+  /// One list: opening a group replaces it with the group's contents and a back row.
+  case drillIn
+  /// Every opened group is listed in its own panel beside its row, with the top level under an
+  /// optional heading.
+  case cascade(heading: String?)
+}
+
 enum SettingsMenuAction: Equatable {
   case choose(String)
   case show(SettingsMenuLevel)
 }
 
-/// Menu structure for a dropdown. Ungrouped options are listed directly; grouped options are
-/// listed beneath one row per group, in the order each group first appears in `options`.
+/// Menu structure for a dropdown. At each level the options of that level are listed directly
+/// and deeper options beneath one row per group, in the order each first appears in `options`.
 struct SettingsMenuContent {
   let options: [SettingsOption]
   let selection: String
 
-  var grouped: Bool { options.contains { $0.group != nil } }
+  var grouped: Bool { options.contains { !$0.path.isEmpty } }
 
   func resolved(_ level: SettingsMenuLevel) -> SettingsMenuLevel {
-    if case .group(let name) = level, !options.contains(where: { $0.group == name }) {
-      return .root
-    }
-    return level
+    options.contains { $0.path.starts(with: level.path) } ? level : .root
   }
 
   func rows(at level: SettingsMenuLevel) -> [SettingsMenuRow] {
-    switch resolved(level) {
-    case .root:
-      var listed = Set<String>()
-      return options.compactMap { option in
-        guard let group = option.group else { return .option(option) }
+    let path = resolved(level).path
+    var listed = Set<String>()
+    let back = path.last.map { [SettingsMenuRow.back(group: $0)] } ?? []
+    return back
+      + options.compactMap { option in
+        guard option.path.starts(with: path) else { return nil }
+        guard option.path.count > path.count else { return .option(option) }
+        let group = option.path[path.count]
         guard listed.insert(group).inserted else { return nil }
-        let members = options.filter { $0.group == group }
+        let members = options.filter { $0.path.starts(with: path + [group]) }
         return .group(
           group, count: members.count, selected: members.first { $0.id == selection })
       }
-    case .group(let name):
-      return [.back(group: name)] + options.filter { $0.group == name }.map(SettingsMenuRow.option)
-    }
   }
 
   var maximumRowCount: Int {
     var levels = [SettingsMenuLevel.root]
-    for group in options.compactMap(\.group) where !levels.contains(.group(group)) {
-      levels.append(.group(group))
+    for option in options {
+      for depth in option.path.indices {
+        let level = SettingsMenuLevel.group(Array(option.path[...depth]))
+        if !levels.contains(level) { levels.append(level) }
+      }
     }
     return levels.map { rows(at: $0).count }.max() ?? 0
   }
@@ -98,7 +121,9 @@ struct SettingsMenuContent {
     -> SettingsMenuRow.ID?
   {
     let rows = rows(at: level)
-    if case .group(let name)? = previous, rows.contains(where: { $0.id == .group(name) }) {
+    if let previous, previous != .root, previous.parent == resolved(level),
+      let name = previous.path.last, rows.contains(where: { $0.id == .group(name) })
+    {
       return .group(name)
     }
     if let row = rows.first(where: { $0.holdsSelection(selection) }) { return row.id }
@@ -121,9 +146,10 @@ struct SettingsMenuContent {
 
   func action(for id: SettingsMenuRow.ID, at level: SettingsMenuLevel) -> SettingsMenuAction? {
     guard let row = rows(at: level).first(where: { $0.id == id }), row.enabled else { return nil }
+    let level = resolved(level)
     switch row {
-    case .back: return .show(.root)
-    case .group(let name, _, _): return .show(.group(name))
+    case .back: return .show(level.parent)
+    case .group(let name, _, _): return .show(.group(level.path + [name]))
     case .option(let option): return .choose(option.id)
     }
   }
@@ -152,6 +178,7 @@ private struct DropdownAnchor {
   let selection: String
   let size: UISize
   let browse: Bool
+  let menu: SettingsMenuStyle
   let choose: (String) -> Void
   let dismiss: () -> Void
 }
@@ -272,6 +299,7 @@ struct SettingsDropdown: View {
   var placeholder = "Select device"
   var surface = Surface.inset
   var browse = false
+  var menu = SettingsMenuStyle.drillIn
   var helpText: String?
   @Environment(\.uiSize) private var size
   @Environment(\.isEnabled) private var enabled
@@ -322,11 +350,13 @@ struct SettingsDropdown: View {
     .accessibilityLabel(title)
     .accessibilityValue(
       selected.map { option in
-        option.accessibilityName ?? option.group.map { "\(option.title), \($0)" } ?? option.title
+        option.accessibilityName ?? option.groupTitle.map { "\(option.title), \($0)" }
+          ?? option.title
       } ?? "No selection"
     )
     .help(
-      helpText ?? selected.flatMap { option in option.group.map { "\($0) — \(option.title)" } }
+      helpText
+        ?? selected.flatMap { option in option.groupTitle.map { "\($0) — \(option.title)" } }
         ?? ""
     )
     .anchorPreference(key: DropdownPreference.self, value: .bounds) { anchor in
@@ -334,7 +364,7 @@ struct SettingsDropdown: View {
         ? [
           DropdownAnchor(
             key: title, bounds: anchor, options: options, selection: selection, size: size,
-            browse: browse,
+            browse: browse, menu: menu,
             choose: {
               selection = $0
               expanded = nil
@@ -371,10 +401,19 @@ extension View {
             .contentShape(Rectangle())
             .onTapGesture { dropdown.dismiss() }
             .accessibilityLabel("Dismiss menu")
-          SettingsDropdownMenu(
-            dropdown: dropdown, bounds: geometry[dropdown.bounds], container: geometry.size
-          )
-          .id(dropdown.key)
+          switch dropdown.menu {
+          case .drillIn:
+            SettingsDropdownMenu(
+              dropdown: dropdown, bounds: geometry[dropdown.bounds], container: geometry.size
+            )
+            .id(dropdown.key)
+          case .cascade(let heading):
+            SettingsCascadeMenu(
+              dropdown: dropdown, heading: heading, bounds: geometry[dropdown.bounds],
+              container: geometry.size
+            )
+            .id(dropdown.key)
+          }
         }
       }
     }
@@ -555,6 +594,349 @@ private struct SettingsDropdownMenu: View {
       let previous = level
       level = next
       highlighted = content.initialHighlight(at: next, from: previous)
+    }
+  }
+}
+
+private let cascadePanelWidth: CGFloat = 300
+private let cascadePanelGap: CGFloat = 2
+/// How long the pointer rests on another row before an open group gives way, so that it can
+/// cross neighbouring rows on its way into the group's panel.
+private let cascadeHoverDelay: TimeInterval = 0.2
+
+/// Where each group row currently is, in the cascade menu's coordinate space.
+private struct CascadeRowFrames: PreferenceKey {
+  struct Key: Hashable {
+    let depth: Int
+    let group: String
+  }
+
+  static var defaultValue: [Key: CGRect] { [:] }
+  static func reduce(value: inout [Key: CGRect], nextValue: () -> [Key: CGRect]) {
+    value.merge(nextValue()) { $1 }
+  }
+}
+
+/// A menu whose groups open in panels of their own: the top level below the dropdown, and each
+/// opened group beside the row that opened it.
+private struct SettingsCascadeMenu: View {
+  /// An opened group and where its row was when it opened.
+  struct Opened: Equatable {
+    let name: String
+    let row: CGRect
+  }
+
+  struct Cursor: Equatable {
+    var depth: Int
+    var row: SettingsMenuRow.ID
+  }
+
+  struct Panel {
+    let rows: [SettingsMenuRow]
+    let frame: CGRect
+  }
+
+  /// Row frames are read when a group opens; holding them outside view state keeps scrolling
+  /// from redrawing the menu.
+  final class RowFrames: @unchecked Sendable {
+    var values: [CascadeRowFrames.Key: CGRect] = [:]
+  }
+
+  static let space = "settings-cascade-menu"
+
+  let dropdown: DropdownAnchor
+  let heading: String?
+  let bounds: CGRect
+  let container: CGSize
+  @State private var opened: [Opened] = []
+  @State private var cursor: Cursor?
+  @State private var frames = RowFrames()
+  @State private var pendingHover: DispatchWorkItem?
+  @FocusState private var focused: Bool
+
+  private var content: SettingsMenuContent {
+    SettingsMenuContent(options: dropdown.options, selection: dropdown.selection)
+  }
+
+  private var rowHeight: CGFloat { CGFloat(dropdown.size.metrics.menu_row_height) }
+  private var headingHeight: CGFloat { heading == nil ? 0 : rowHeight + 1 }
+
+  private func rows(at depth: Int) -> [SettingsMenuRow]? {
+    rows(in: opened.prefix(depth).map(\.name))
+  }
+
+  private func rows(in path: [String]) -> [SettingsMenuRow]? {
+    let level = SettingsMenuLevel(path)
+    let content = content
+    guard content.resolved(level) == level else { return nil }
+    return content.rows(at: level).filter { $0.id != .back }
+  }
+
+  /// The top level hangs below the dropdown. Each group's panel starts level with its row and
+  /// moves up as far as it must to fit the window. Panels run rightwards until one does not
+  /// fit, then leftwards, so that a panel covers its parent only when neither side has room.
+  private var panels: [Panel] {
+    let margin = Theme.menuOffset
+    var result: [Panel] = []
+    var rightwards = true
+    for depth in 0...opened.count {
+      guard let rows = rows(at: depth) else { break }
+      let wanted = CGFloat(rows.count) * rowHeight + 2 * Theme.menuInset
+      guard let parent = result.last?.frame else {
+        let width = min(
+          max(bounds.width, groupedMenuMinimumWidth), container.width - 2 * margin)
+        let x = max(margin, min(bounds.minX, container.width - margin - width))
+        let y = bounds.maxY + margin
+        let height = min(wanted + headingHeight, max(0, container.height - margin - y))
+        result.append(Panel(rows: rows, frame: CGRect(x: x, y: y, width: width, height: height)))
+        continue
+      }
+      let width = min(cascadePanelWidth, container.width - 2 * margin)
+      let height = min(wanted, container.height - 2 * margin)
+      let right = parent.maxX + cascadePanelGap
+      let left = parent.minX - cascadePanelGap - width
+      let fitsRight = right + width <= container.width - margin
+      let fitsLeft = left >= margin
+      if fitsRight != fitsLeft { rightwards = fitsRight }
+      let x =
+        fitsRight || fitsLeft
+        ? (rightwards ? right : left) : container.width - margin - width
+      let row = opened[depth - 1].row.minY
+      let level = min(max(row, parent.minY), parent.maxY - rowHeight) - Theme.menuInset
+      let y = max(margin, min(level, container.height - margin - height))
+      result.append(Panel(rows: rows, frame: CGRect(x: x, y: y, width: width, height: height)))
+    }
+    return result
+  }
+
+  var body: some View {
+    let panels = panels
+    ZStack(alignment: .topLeading) {
+      ForEach(Array(panels.enumerated()), id: \.offset) { depth, panel in
+        self.panel(panel, depth: depth)
+          .frame(width: panel.frame.width, height: panel.frame.height)
+          .padding(.leading, panel.frame.minX)
+          .padding(.top, panel.frame.minY)
+      }
+    }
+    .frame(width: container.width, height: container.height, alignment: .topLeading)
+    .coordinateSpace(name: Self.space)
+    .onPreferenceChange(CascadeRowFrames.self) { [frames] in frames.values = $0 }
+    .font(Theme.font(dropdown.size.metrics.font_size))
+    .focusable().focusEffectDisabled().focused($focused)
+    .onAppear {
+      cursor = content.initialHighlight(at: .root).map { Cursor(depth: 0, row: $0) }
+      focused = true
+    }
+    .onDisappear { pendingHover?.cancel() }
+    .onKeyPress(.escape) {
+      dropdown.dismiss()
+      return .handled
+    }
+    .onKeyPress(.upArrow) {
+      moveCursor(-1)
+      return .handled
+    }
+    .onKeyPress(.downArrow) {
+      moveCursor(1)
+      return .handled
+    }
+    .onKeyPress(.rightArrow) {
+      guard let cursor, case .group = cursor.row else { return .ignored }
+      activate(cursor.row, depth: cursor.depth, entering: true)
+      return .handled
+    }
+    .onKeyPress(.leftArrow) {
+      guard let depth = cursor?.depth, depth > 0, opened.indices.contains(depth - 1) else {
+        return .ignored
+      }
+      cursor = Cursor(depth: depth - 1, row: .group(opened[depth - 1].name))
+      opened = Array(opened.prefix(depth - 1))
+      return .handled
+    }
+    .onKeyPress(.return) {
+      if let cursor { activate(cursor.row, depth: cursor.depth, entering: true) }
+      return .handled
+    }
+    .onKeyPress(.space) {
+      if let cursor { activate(cursor.row, depth: cursor.depth, entering: true) }
+      return .handled
+    }
+    .onKeyPress(.tab) {
+      dropdown.dismiss()
+      return .ignored
+    }
+  }
+
+  private func panel(_ panel: Panel, depth: Int) -> some View {
+    let size = dropdown.size
+    let metrics = size.metrics
+    let radius = metrics.corner_radius + 1
+    return VStack(spacing: 0) {
+      if depth == 0, let heading {
+        Text(heading)
+          .font(Theme.font(metrics.label_font_size)).foregroundStyle(Theme.label)
+          .padding(.horizontal, metrics.horizontal_padding)
+          .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
+          .accessibilityAddTraits(.isHeader)
+        Rectangle().fill(Theme.divider).frame(height: 1)
+      }
+      ScrollViewReader { proxy in
+        ScrollView {
+          VStack(spacing: 0) {
+            ForEach(panel.rows) { row in
+              Button {
+                activate(row.id, depth: depth, entering: false)
+              } label: {
+                label(row, size: size)
+                  .padding(.leading, metrics.horizontal_padding - Theme.menuInset)
+                  .frame(height: rowHeight)
+                  .background(
+                    highlights(row, depth: depth) ? Theme.highlight : Color.clear,
+                    in: RoundedRectangle(cornerRadius: metrics.corner_radius - 2)
+                  )
+                  .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+              .disabled(!row.enabled)
+              .modifier(MenuRowAccessibility(row: row, selection: dropdown.selection))
+              .onHover { hover(row, depth: depth, inside: $0) }
+              .background { rowFrame(row, depth: depth) }
+              .id(row.id)
+            }
+          }.padding(Theme.menuInset)
+        }
+        .onAppear {
+          if let cursor, cursor.depth == depth { proxy.scrollTo(cursor.row, anchor: .center) }
+        }
+        .onChange(of: cursor) { _, value in
+          if let value, value.depth == depth { proxy.scrollTo(value.row) }
+        }
+      }
+    }
+    .background(Theme.inset, in: RoundedRectangle(cornerRadius: radius))
+    .overlay {
+      RoundedRectangle(cornerRadius: radius).strokeBorder(
+        Theme.border, lineWidth: Theme.borderWidth)
+    }
+  }
+
+  @ViewBuilder
+  private func rowFrame(_ row: SettingsMenuRow, depth: Int) -> some View {
+    if case .group(let name, _, _) = row {
+      GeometryReader { geometry in
+        Color.clear.preference(
+          key: CascadeRowFrames.self,
+          value: [.init(depth: depth, group: name): geometry.frame(in: .named(Self.space))])
+      }
+    }
+  }
+
+  /// The row under the cursor, and the row of every opened group.
+  private func highlights(_ row: SettingsMenuRow, depth: Int) -> Bool {
+    if cursor == Cursor(depth: depth, row: row.id) { return true }
+    guard opened.indices.contains(depth) else { return false }
+    return row.id == .group(opened[depth].name)
+  }
+
+  @ViewBuilder
+  private func label(_ row: SettingsMenuRow, size: UISize) -> some View {
+    let metrics = size.metrics
+    switch row {
+    case .back:
+      EmptyView()
+    case .group(let name, _, let selected):
+      HStack(spacing: 0) {
+        Image(systemName: "folder")
+          .foregroundStyle(Theme.secondary)
+          .frame(width: metrics.checkbox_size + metrics.label_gap, alignment: .leading)
+        Text(name).lineLimit(1).truncationMode(.tail)
+          .foregroundStyle(selected == nil ? Theme.label : Theme.primary)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        if selected != nil {
+          CheckMark().fill(Theme.fill)
+            .frame(width: metrics.checkbox_size, height: metrics.checkbox_size)
+        }
+        Image(systemName: "chevron.right").font(Theme.chevronFont(metrics))
+          .foregroundStyle(Theme.secondary)
+          .frame(width: size.dropdownAccessoryWidth)
+      }
+    case .option(let option):
+      let selected = option.id == dropdown.selection
+      HStack(spacing: 0) {
+        Text(option.title).lineLimit(1).truncationMode(.tail)
+          .foregroundStyle(!option.enabled ? Theme.muted : selected ? Theme.primary : Theme.label)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        CheckMark().fill(Theme.fill)
+          .frame(width: metrics.checkbox_size, height: metrics.checkbox_size)
+          .opacity(selected ? 1 : 0)
+          .frame(width: size.dropdownAccessoryWidth)
+      }
+    }
+  }
+
+  /// Shows what is under the pointer: a group's panel, or nothing deeper for an option.
+  private func hover(_ row: SettingsMenuRow, depth: Int, inside: Bool) {
+    pendingHover?.cancel()
+    pendingHover = nil
+    guard inside, row.enabled else { return }
+    cursor = Cursor(depth: depth, row: row.id)
+    var group: String?
+    if case .group(let name, _, _) = row { group = name }
+    let current = opened.indices.contains(depth) ? opened[depth].name : nil
+    guard group != current else { return }
+    guard current != nil else {
+      show(group, at: depth)
+      return
+    }
+    let work = DispatchWorkItem { MainActor.assumeIsolated { show(group, at: depth) } }
+    pendingHover = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + cascadeHoverDelay, execute: work)
+  }
+
+  /// Closes every panel deeper than `depth`, then opens `group` from that panel if given.
+  private func show(_ group: String?, at depth: Int) {
+    var next = Array(opened.prefix(depth))
+    if let group {
+      next.append(
+        Opened(name: group, row: frames.values[.init(depth: depth, group: group)] ?? .zero))
+    }
+    opened = next
+  }
+
+  private func moveCursor(_ direction: Int) {
+    let depth = min(cursor?.depth ?? 0, opened.count)
+    guard let rows = rows(at: depth) else { return }
+    var next: SettingsMenuRow.ID?
+    if let index = rows.firstIndex(where: { $0.id == cursor?.row }) {
+      var candidate = index + direction
+      while rows.indices.contains(candidate), !rows[candidate].enabled { candidate += direction }
+      next = rows.indices.contains(candidate) ? rows[candidate].id : rows[index].id
+    } else {
+      next = (direction > 0 ? rows.first(where: \.enabled) : rows.last(where: \.enabled))?.id
+    }
+    guard let next else { return }
+    cursor = Cursor(depth: depth, row: next)
+    if opened.indices.contains(depth), next != .group(opened[depth].name) { show(nil, at: depth) }
+  }
+
+  /// Chooses an option or opens a group; `entering` also moves the cursor into the group.
+  private func activate(_ id: SettingsMenuRow.ID, depth: Int, entering: Bool) {
+    pendingHover?.cancel()
+    pendingHover = nil
+    guard let row = rows(at: depth)?.first(where: { $0.id == id }), row.enabled else { return }
+    switch row {
+    case .back:
+      return
+    case .option(let option):
+      dropdown.choose(option.id)
+    case .group(let name, _, _):
+      show(name, at: depth)
+      cursor = Cursor(depth: depth, row: id)
+      let inside = rows(in: opened.prefix(depth).map(\.name) + [name])
+      if entering, let first = inside?.first(where: \.enabled) {
+        cursor = Cursor(depth: depth + 1, row: first.id)
+      }
     }
   }
 }

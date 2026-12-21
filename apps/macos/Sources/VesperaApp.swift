@@ -337,14 +337,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 
-  /// Closing the window quits, so it goes through the same unsaved-changes check as Quit.
+  /// Closing the window quits, so it keeps unsaved changes the same way as Quit.
   func windowShouldClose(_ sender: NSWindow) -> Bool {
     NSApp.terminate(nil)
     return false
   }
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    presets.prepareToTerminate() ? .terminateNow : .terminateCancel
+    presets.prepareToTerminate()
+    return .terminateNow
   }
 
   @objc private func openAudioSettings() { audio.showsSettings = true }

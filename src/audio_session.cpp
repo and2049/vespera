@@ -94,14 +94,6 @@ struct CapabilitySnapshot {
   }
 };
 
-float block_peak(const float *samples, uint32_t frames) noexcept {
-  float peak = 0.0f;
-  for (uint32_t i = 0; i < frames; ++i) {
-    peak = std::max(peak, std::fabs(samples[i]));
-  }
-  return peak;
-}
-
 // Meter energy is accumulated as squared magnitude in fixed point so control-thread interval
 // differences of the monotonic totals stay exact however long the stream runs. Modular uint64
 // arithmetic keeps them exact across wraparound while one interval holds fewer than 2^24
@@ -716,9 +708,10 @@ bool meter_inputs(AudioSession::CallbackState &state, const ae_audio_block &bloc
   float input_peak = 0.0f;
   bool input_finite = true;
   for (uint32_t channel = 0; channel < block.input_channels; ++channel) {
-    input_peak = std::max(input_peak, block_peak(block.inputs[channel], block.frames));
+    input_peak =
+        std::max(input_peak, vespera::detail::peak_magnitude(block.inputs[channel], block.frames));
     input_finite =
-        input_finite && vespera::detail::finite_samples(&block.inputs[channel], 1, block.frames);
+        input_finite && vespera::detail::finite_samples(block.inputs[channel], block.frames);
   }
   if (input_peak > state.input_peak.load(std::memory_order_relaxed)) {
     state.input_peak.store(input_peak, std::memory_order_relaxed);
@@ -799,9 +792,7 @@ ae_process_result process_stream(void *user, const ae_audio_block *block) noexce
   }
   const auto tempo =
       state.tempo.context((flags & VS_PROCESS_DISCONTINUITY) ? VS_TEMPO_DISCONTINUITY : 0);
-  for (uint32_t f = 0; f < block->frames; ++f) {
-    state.clicks[f] = state.tempo.sample();
-  }
+  state.tempo.render(state.clicks.data(), block->frames);
   state.beat_position.store(state.tempo.beat_position(), std::memory_order_relaxed);
 
   const uint32_t frames = block->frames;
@@ -918,7 +909,7 @@ ae_process_result process_stream(void *user, const ae_audio_block *block) noexce
 
   float output_peak = 0.0f;
   for (uint32_t channel = 0; channel < max_output_channels; ++channel) {
-    output_peak = std::max(output_peak, block_peak(output[channel], frames));
+    output_peak = std::max(output_peak, vespera::detail::peak_magnitude(output[channel], frames));
   }
   if (output_peak > state.output_peak.load(std::memory_order_relaxed)) {
     state.output_peak.store(output_peak, std::memory_order_relaxed);

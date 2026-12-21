@@ -5,7 +5,7 @@
 #include <string>
 
 struct ae_context {
-  int unused = 0;
+  uint64_t device_changes_seen = 0;
 };
 
 struct ae_stream {
@@ -110,7 +110,7 @@ ae_result ae_context_create(const ae_context_options *options, ae_context **out_
       options->api_version_minor != AE_API_VERSION_MINOR) {
     return AE_ERROR_INCOMPATIBLE_ABI;
   }
-  *out_context = new ae_context();
+  *out_context = new ae_context{state.device_changes};
   ++state.contexts_alive;
   return AE_OK;
 }
@@ -126,7 +126,10 @@ ae_result ae_context_destroy(ae_context *context) {
   return AE_OK;
 }
 
-ae_result ae_context_refresh_devices(ae_context *) { return AE_OK; }
+ae_result ae_context_refresh_devices(ae_context *context) {
+  context->device_changes_seen = state.device_changes;
+  return AE_OK;
+}
 
 ae_result ae_context_get_diagnostic(const ae_context *, ae_diagnostic *out) {
   *out = {};
@@ -232,10 +235,13 @@ ae_result ae_device_snapshot_release(ae_device_snapshot *snapshot) {
   return AE_OK;
 }
 
-ae_result ae_stream_open(ae_context *, const ae_stream_request *request, ae_stream **out_stream,
-                         ae_stream_format *out_format) {
+ae_result ae_stream_open(ae_context *context, const ae_stream_request *request,
+                         ae_stream **out_stream, ae_stream_format *out_format) {
   ++state.open_calls;
   *out_stream = nullptr;
+  if (context->device_changes_seen < state.device_changes) {
+    return AE_ERROR_NOT_FOUND;
+  }
   state.last_request = *request;
   state.requested_input_device = request->input_device_id;
   state.requested_output_device = request->output_device_id;

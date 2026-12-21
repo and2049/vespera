@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -86,6 +87,41 @@ int main() {
     const auto beat = clock.beat_position();
     clock.prepare(96000, {120, false, -6}, beat);
     check(clock.beat_position() == beat);
+
+    // Block rendering equals stepping frame by frame, in output and in the state it leaves,
+    // across beats, clicks, level ramps and setting changes, at whole and fractional rates.
+    for (double rate : {44100., 48000., 44099.37}) {
+      for (bool enabled : {false, true}) {
+        vespera::TempoClock stepped;
+        vespera::TempoClock rendered;
+        stepped.prepare(rate, {171, enabled, -9}, 2.75);
+        rendered.prepare(rate, {171, enabled, -9}, 2.75);
+        std::vector<float> expected(1024), actual(1024);
+        const auto total = static_cast<uint64_t>(rate * 12);
+        uint64_t frame = 0;
+        uint32_t change = 0;
+        while (frame < total) {
+          const auto count = static_cast<uint32_t>(1 + (frame * 7) % 1021);
+          if (frame > (change + 1) * static_cast<uint64_t>(rate * 2)) {
+            ++change;
+            const vespera::TempoSettings next{90.0 + 25 * change, (change % 2 == 1) != enabled,
+                                              -3.0f * static_cast<float>(change)};
+            check(stepped.set_settings(next) && rendered.set_settings(next));
+          }
+          for (uint32_t i = 0; i < count; ++i) {
+            expected[i] = stepped.sample();
+          }
+          actual.assign(actual.size(), 7.0f);
+          rendered.render(actual.data(), count);
+          check(std::equal(expected.begin(), expected.begin() + count, actual.begin()));
+          check(stepped.beat_position() == rendered.beat_position());
+          frame += count;
+        }
+        rendered.render(actual.data(), 0);
+        check(stepped.beat_position() == rendered.beat_position());
+        check(stepped.sample() == rendered.sample());
+      }
+    }
 
     vespera::TapTempo tap;
     check(!tap.push(0));

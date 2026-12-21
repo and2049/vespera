@@ -135,6 +135,15 @@ endif()
 
 include(cmake/VesperaSDK.cmake)
 
+if(PROJECT_IS_TOP_LEVEL AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  # Optimized LLVM IR and optimization remarks for the audio callback path, under <build>/ir.
+  add_custom_target(ir
+    COMMAND "${CMAKE_COMMAND}" "-DBUILD_DIR=${PROJECT_BINARY_DIR}"
+      "-DSOURCE_DIR=${PROJECT_SOURCE_DIR}" -P "${PROJECT_SOURCE_DIR}/cmake/emit-ir.cmake"
+    VERBATIM
+  )
+endif()
+
 if(BUILD_TESTING)
   add_subdirectory(tests)
 endif()

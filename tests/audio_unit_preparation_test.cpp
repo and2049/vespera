@@ -9,6 +9,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -18,6 +19,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <limits>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -336,6 +338,46 @@ void unwritten_parameters_may_change() {
   settle();
 }
 
+void non_finite_output_fails_the_block() {
+  behave({});
+  using Wrapper = vespera::sdk::AudioUnitModule<Unpaced>;
+  const float values[] = {std::numeric_limits<float>::infinity(),
+                          -std::numeric_limits<float>::infinity(),
+                          std::numeric_limits<float>::quiet_NaN()};
+  for (const uint32_t channels : {1u, 2u}) {
+    // The first and last frames, and frames on either side of a vector-width boundary.
+    for (const int frame : {0, 16, 17, 100}) {
+      for (const float value : values) {
+        on_worker([&] {
+          void *instance = nullptr;
+          check(Wrapper::api.create(&instance) == VS_OK);
+          vs_prepare_info info{sizeof(info), 48000, 128, channels};
+          vs_module_timing timing{sizeof(timing), 0, 0};
+          check(Wrapper::api.prepare(instance, &info, &timing) == VS_OK);
+          std::array<float, 101> in{}, left{}, right{};
+          in.fill(.5f);
+          const float *inputs[] = {in.data(), in.data()};
+          float *outputs[] = {left.data(), right.data()};
+          vs_process_block block{sizeof(block), inputs, outputs, channels, 101, 0, 0,
+                                 nullptr,       0,      nullptr, nullptr,  0,   0};
+          check(Wrapper::api.process(instance, &block) == VS_OK);
+          check(left[100] == .5f);
+          fake_au::behaviour().non_finite_frame = frame;
+          fake_au::behaviour().non_finite_value = value;
+          const vs_result result = Wrapper::api.process(instance, &block);
+          fake_au::behaviour().non_finite_frame = -1;
+          check(result == VS_ERROR_PROCESS);
+          check(std::all_of(left.begin(), left.end(), [](float sample) { return sample == 0; }));
+          check(channels == 1 ||
+                std::all_of(right.begin(), right.end(), [](float sample) { return sample == 0; }));
+          Wrapper::api.destroy(instance);
+        });
+      }
+    }
+  }
+  settle();
+}
+
 void represented_values_hold() {
   behave({});
   using Wrapper = vespera::sdk::AudioUnitModule<Represented>;
@@ -599,6 +641,7 @@ int main(int argc, char **argv) {
       {"persistent_reverts_fail_preparation", persistent_reverts_fail_preparation},
       {"revert_during_setup_is_given_again", revert_during_setup_is_given_again},
       {"unwritten_parameters_may_change", unwritten_parameters_may_change},
+      {"non_finite_output_fails_the_block", non_finite_output_fails_the_block},
       {"represented_values_hold", represented_values_hold},
       {"unreadable_parameters_are_reported", unreadable_parameters_are_reported},
       {"only_the_paced_part_takes_playback_time", only_the_paced_part_takes_playback_time},

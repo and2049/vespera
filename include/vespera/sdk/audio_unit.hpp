@@ -1376,10 +1376,17 @@ template <class Configuration> class AudioUnitModule {
       if (output.buffers[c].mData != block.outputs[c] + offset) {
         return VS_ERROR_PROCESS;
       }
+      // Scanned to the end without an early exit, which keeps the loop a reduction the compiler
+      // vectorizes.
+      constexpr uint32_t exponent = 0x7f800000u;
+      const float *rendered = block.outputs[c] + offset;
+      uint32_t non_finite = 0;
       for (uint32_t f = 0; f < frames; ++f) {
-        if (!std::isfinite(block.outputs[c][offset + f])) {
-          return VS_ERROR_PROCESS;
-        }
+        non_finite |=
+            static_cast<uint32_t>((std::bit_cast<uint32_t>(rendered[f]) & exponent) == exponent);
+      }
+      if (non_finite != 0) {
+        return VS_ERROR_PROCESS;
       }
     }
     return VS_OK;

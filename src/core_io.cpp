@@ -1,7 +1,9 @@
 #include <vespera/core_io.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <utility>
 
@@ -51,6 +53,42 @@ float one_pole(double sample_rate, double seconds) noexcept {
 }
 
 float finite_or_zero(float sample) noexcept { return std::isfinite(sample) ? sample : 0.0f; }
+
+// Whether a block may be processed a channel at a time instead of a frame at a time: every input
+// run is either the very run its own output replaces or apart from every output run.
+bool channelwise(const float *const *inputs, uint32_t input_channels, float *const *outputs,
+                 uint32_t output_channels, uint32_t frames) noexcept {
+  for (uint32_t i = 0; i < input_channels; ++i) {
+    for (uint32_t o = 0; o < output_channels; ++o) {
+      const auto input = reinterpret_cast<std::uintptr_t>(inputs[i]);
+      const auto output = reinterpret_cast<std::uintptr_t>(outputs[o]);
+      const std::uintptr_t bytes = static_cast<std::uintptr_t>(frames) * sizeof(float);
+      const bool apart = input + bytes <= output || output + bytes <= input;
+      if (!apart && !(i == o && input == output)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+void scale_finite(const float *input, float *output, uint32_t frames, float gain) noexcept {
+  for (uint32_t n = 0; n < frames; ++n) {
+    output[n] = finite_or_zero(input[n]) * gain;
+  }
+}
+
+void copy_finite(const float *input, float *output, uint32_t frames) noexcept {
+  for (uint32_t n = 0; n < frames; ++n) {
+    output[n] = finite_or_zero(input[n]);
+  }
+}
+
+void scale(const float *input, float *output, uint32_t frames, float gain) noexcept {
+  for (uint32_t n = 0; n < frames; ++n) {
+    output[n] = input[n] * gain;
+  }
+}
 
 uint32_t doubler_delay_frames(const CoreIoSettings &settings, double sample_rate) noexcept {
   if (!settings.doubler_enabled) {
@@ -257,6 +295,28 @@ double CoreIoProcessor::splice_score(const float *ring, uint32_t reference, uint
   return cross / std::sqrt(energy + 1e-30);
 }
 
+// splice_score for several candidates at once. Each candidate keeps its own sums, accumulated in
+// the same order as splice_score, so every score is identical to scoring it alone; running the
+// independent sums side by side is what makes the search fast.
+void CoreIoProcessor::splice_scores(const float *ring, uint32_t reference,
+                                    const std::array<uint32_t, splice_lanes> &candidates,
+                                    uint32_t step,
+                                    std::array<double, splice_lanes> &scores) const noexcept {
+  std::array<double, splice_lanes> cross{};
+  std::array<double, splice_lanes> energy{};
+  for (uint32_t k = 0; k < pitch_correlation_; k += step) {
+    const double a = ring[(pitch_write_ - reference - k) & pitch_mask_];
+    for (uint32_t lane = 0; lane < splice_lanes; ++lane) {
+      const double b = ring[(pitch_write_ - candidates[lane] - k) & pitch_mask_];
+      cross[lane] += a * b;
+      energy[lane] += b * b;
+    }
+  }
+  for (uint32_t lane = 0; lane < splice_lanes; ++lane) {
+    scores[lane] = cross[lane] / std::sqrt(energy[lane] + 1e-30);
+  }
+}
+
 // Restarts a silent tap at the delay within its search range whose recent waveform best matches
 // the audible tap, so the following crossfade sums coherent rather than arbitrarily phased grains.
 // The search scans a grid of roughly 16 kHz resolution and then halves the lag step around the
@@ -278,12 +338,27 @@ void CoreIoProcessor::splice_tap(uint32_t channels, uint32_t tap) noexcept {
 
     uint32_t chosen = low + pitch_search_ / 2;
     double best = splice_score(ring, reference, chosen, coarse_step);
-    for (uint32_t candidate = low; candidate <= high; candidate += coarse_step) {
-      const double score = splice_score(ring, reference, candidate, coarse_step);
-      if (score > best) {
-        best = score;
-        chosen = candidate;
+    const uint32_t coarse_terms = (pitch_correlation_ + coarse_step - 1) / coarse_step;
+    for (uint32_t first = low; first <= high;) {
+      std::array<uint32_t, splice_lanes> candidates;
+      std::array<double, splice_lanes> scores;
+      uint32_t count = 0;
+      for (uint32_t candidate = first; count < splice_lanes; ++count, candidate += coarse_step) {
+        if (candidate > high) {
+          break;
+        }
+        candidates[count] = candidate;
       }
+      std::fill(candidates.begin() + count, candidates.end(), first);
+      splice_scores(ring, reference, candidates, coarse_step, scores);
+      splice_terms_ += count * coarse_terms;
+      for (uint32_t lane = 0; lane < count; ++lane) {
+        if (scores[lane] > best) {
+          best = scores[lane];
+          chosen = candidates[lane];
+        }
+      }
+      first += count * coarse_step;
     }
     if (coarse_step > 1) {
       best = splice_score(ring, reference, chosen, refine_step);
@@ -363,6 +438,31 @@ float CoreIoProcessor::gate(GateChannel &channel, float sample) noexcept {
   return sample * channel.gain;
 }
 
+// One channel of a block at a constant input gain. A gate that is switched off and fully open
+// passes its input unchanged and only tracks the envelope, which leaves the scaling a loop the
+// compiler vectorizes.
+void CoreIoProcessor::gate_block(GateChannel &channel, const float *input, float *output,
+                                 uint32_t frames, float gain) noexcept {
+  const bool transparent = !settings_.gate_enabled && channel.state == GateState::open &&
+                           channel.gain == 1.0f && channel.hold_remaining == gate_hold_frames_;
+  if (!transparent) {
+    for (uint32_t n = 0; n < frames; ++n) {
+      output[n] = gate(channel, finite_or_zero(input[n]) * gain);
+    }
+    return;
+  }
+  scale_finite(input, output, frames, gain);
+  float envelope = channel.envelope;
+  for (uint32_t n = 0; n < frames; ++n) {
+    const float level = std::abs(output[n]);
+    envelope = level > envelope ? level : envelope * envelope_release_;
+    if (envelope < 1e-20f) {
+      envelope = 0.0f;
+    }
+  }
+  channel.envelope = envelope;
+}
+
 float CoreIoProcessor::read_pitch(uint32_t channel, double delay) const noexcept {
   const float *ring = pitch_buffer_.data() + static_cast<std::size_t>(channel) * (pitch_mask_ + 1);
   const auto whole = static_cast<uint32_t>(delay);
@@ -400,6 +500,15 @@ bool CoreIoProcessor::process_input(const float *const *inputs, float *const *ou
   }
 
   const bool pitch_available = latency_mode_ == TransposeLatency::fixed;
+  if (!pitch_available && !input_gain_.active() &&
+      channelwise(inputs, channels, outputs, channels, frames)) {
+    const auto gain = static_cast<float>(input_gain_.current());
+    for (uint32_t c = 0; c < channels; ++c) {
+      gate_block(gates_[c], inputs[c], outputs[c], frames, gain);
+    }
+    pitch_write_ = (pitch_write_ + frames) & pitch_mask_;
+    return true;
+  }
   const uint32_t ring_stride = pitch_mask_ + 1;
   const double window = pitch_window_;
   const double longest_delay = pitch_min_delay + pitch_window_ + pitch_search_;
@@ -495,6 +604,33 @@ bool CoreIoProcessor::process_output(const float *const *inputs, uint32_t input_
     reset_output();
     output_input_channels_ = input_channels;
     output_output_channels_ = output_channels;
+  }
+
+  if (!output_gain_.active() &&
+      channelwise(inputs, input_channels, outputs, output_channels, frames)) {
+    const auto gain = static_cast<float>(output_gain_.current());
+    if (output_channels == 1) {
+      scale_finite(inputs[0], outputs[0], frames, gain);
+      return true;
+    }
+    // With the doubler delay settled and the ring longer than the block plus the delay, no frame
+    // of this block overwrites one a later frame reads, so the ring is written first.
+    const uint32_t ring_frames = doubler_mask_ + 1;
+    if (doubler_fade_remaining_ == 0 && doubler_target_delay_ == doubler_active_delay_ &&
+        static_cast<uint64_t>(frames) + doubler_active_delay_ <= ring_frames) {
+      float *ring = doubler_buffer_.data();
+      const float *source = inputs[input_channels == 2 ? 1 : 0];
+      const uint32_t to_end = std::min(frames, ring_frames - doubler_write_);
+      copy_finite(source, ring + doubler_write_, to_end);
+      copy_finite(source + to_end, ring, frames - to_end);
+      scale_finite(inputs[0], outputs[0], frames, gain);
+      const uint32_t read = (doubler_write_ - doubler_active_delay_) & doubler_mask_;
+      const uint32_t read_to_end = std::min(frames, ring_frames - read);
+      scale(ring + read, outputs[1], read_to_end, gain);
+      scale(ring, outputs[1] + read_to_end, frames - read_to_end, gain);
+      doubler_write_ = (doubler_write_ + frames) & doubler_mask_;
+      return true;
+    }
   }
 
   for (uint32_t n = 0; n < frames; ++n) {

@@ -267,6 +267,10 @@ OSStatus render(void *instance, AudioUnitRenderActionFlags *flags, const AudioTi
     for (UInt32 i = 0; i < frames; ++i) {
       out[i] = in[i] * gain;
     }
+    const int non_finite = behaviour().non_finite_frame;
+    if (c + 1 == data->mNumberBuffers && non_finite >= 0 && UInt32(non_finite) < frames) {
+      out[non_finite] = behaviour().non_finite_value;
+    }
   }
   return noErr;
 }

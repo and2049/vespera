@@ -1,6 +1,7 @@
 #ifndef VESPERA_CORE_IO_HPP
 #define VESPERA_CORE_IO_HPP
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -162,12 +163,18 @@ private:
   void reset_input() noexcept;
   void reset_output() noexcept;
   float gate(GateChannel &channel, float sample) noexcept;
+  void gate_block(GateChannel &channel, const float *input, float *output, uint32_t frames,
+                  float gain) noexcept;
   float read_pitch(uint32_t channel, double delay) const noexcept;
   static PitchDirection direction_for(double ratio) noexcept;
   void engage_pitch() noexcept;
   void splice_tap(uint32_t channels, uint32_t tap) noexcept;
   double splice_score(const float *ring, uint32_t reference, uint32_t candidate,
                       uint32_t step) noexcept;
+  static constexpr uint32_t splice_lanes = 8;
+  void splice_scores(const float *ring, uint32_t reference,
+                     const std::array<uint32_t, splice_lanes> &candidates, uint32_t step,
+                     std::array<double, splice_lanes> &scores) const noexcept;
   static void silence(float *const *outputs, uint32_t channels, uint32_t frames) noexcept;
 
   CoreIoSettings settings_{};

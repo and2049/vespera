@@ -82,7 +82,32 @@ public:
     return output;
   }
 
+  // Writes what `frames` successive sample() calls return. A block with no beat, no sounding
+  // click and a settled level is filled without stepping the clock frame by frame.
+  void render(float *output, uint32_t frames) noexcept {
+    if (frames != 0 && silent_for(frames)) {
+      std::fill_n(output, frames, 0.0f);
+      click_age_ += frames;
+      frames_ += frames;
+      return;
+    }
+    for (uint32_t frame = 0; frame < frames; ++frame) {
+      output[frame] = sample();
+    }
+  }
+
 private:
+  // Whether the next `frames` sample() calls would each return zero and change nothing but the
+  // frame count and the click age. The beat position never decreases, so the last frame decides
+  // whether a beat falls in the run; a whole click age below 2^52 advances exactly by addition.
+  bool silent_for(uint32_t frames) const noexcept {
+    const double last_beat =
+        anchor_ + static_cast<double>(frames_ + (frames - 1)) * settings_.bpm / (60 * rate_);
+    return !(last_beat + 1e-10 >= next_beat_) && gain_ == target_gain_ &&
+           !(click_age_ / rate_ < 0.04) && click_age_ == std::floor(click_age_) &&
+           click_age_ < 4503599627370496.0;
+  }
+
   double rate_ = 48000;
   TempoSettings settings_;
   double anchor_ = 0;
