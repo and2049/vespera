@@ -174,6 +174,88 @@ private:
   std::size_t odd_position_ = 0;
 };
 
+// One halfband FIR at two consecutive positions: lane i filters samples[i], samples[i + 1], ...
+// Each lane keeps the summation order of a single filter. Its rounding still depends on which
+// multiply-adds the compiler fuses.
+template <std::size_t Count>
+std::array<double, 2> halfband_pair(const std::array<double, Count> &taps,
+                                    const double *samples) noexcept {
+  std::array<double, 2> sum{};
+  for (std::size_t j = 0; j < Count / 2; ++j) {
+    for (std::size_t lane = 0; lane < 2; ++lane) {
+      sum[lane] += taps[j] * (samples[j + lane] + samples[Count - 1 - j + lane]);
+    }
+  }
+  return sum;
+}
+
+// A mirrored history that takes two samples at a time and filters it at both of them.
+template <int Order, const std::array<double, 2 * Order + 2> &Taps> class HalfbandPairHistory {
+public:
+  static constexpr std::size_t count = HalfbandKernel<Order>::taps;
+
+  // Returns the filter's output at `older`, then at `newer`.
+  std::array<double, 2> process(double older, double newer) noexcept {
+    position_ = position_ == 0 ? length - 2 : position_ - 2;
+    for (const std::size_t base : {position_, position_ + length}) {
+      history_[base] = newer;
+      history_[base + 1] = older;
+    }
+    const auto sums = halfband_pair(Taps, history_.data() + position_);
+    return {sums[1], sums[0]};
+  }
+
+  // The sample `delay` steps before the newest.
+  double operator[](std::size_t delay) const noexcept { return history_[position_ + delay]; }
+
+  void reset() noexcept {
+    history_.fill(0.0);
+    position_ = 0;
+  }
+
+private:
+  static constexpr std::size_t length = count + 2;
+  std::array<double, 2 * length> history_{};
+  std::size_t position_ = 0;
+};
+
+// The interpolator and decimator around twice the base rate, two samples at a time.
+template <int Order, const std::array<double, 2 * Order + 2> &Taps> class HalfbandInnerStage {
+public:
+  static constexpr std::size_t odd_delay = Order + 1;
+  static_assert(odd_delay % 2 == 0, "the odd samples are delayed in pairs");
+
+  // The four output-rate samples that follow two input samples, in time order.
+  std::array<double, 4> interpolate(double older, double newer) noexcept {
+    const auto sums = up_.process(older, newer);
+    return {2.0 * sums[0], up_[Order + 1], 2.0 * sums[1], up_[Order]};
+  }
+
+  // Consumes four samples in time order and returns two.
+  std::array<double, 2> decimate(const std::array<double, 4> &samples) noexcept {
+    const auto sums = down_.process(samples[0], samples[2]);
+    double *odd = odd_.data() + odd_position_;
+    const std::array<double, 2> result{sums[0] + 0.5 * odd[0], sums[1] + 0.5 * odd[1]};
+    odd[0] = samples[1];
+    odd[1] = samples[3];
+    odd_position_ = odd_position_ + 2 == odd_delay ? 0 : odd_position_ + 2;
+    return result;
+  }
+
+  void reset() noexcept {
+    up_.reset();
+    down_.reset();
+    odd_.fill(0.0);
+    odd_position_ = 0;
+  }
+
+private:
+  HalfbandPairHistory<Order, Taps> up_;
+  HalfbandPairHistory<Order, Taps> down_;
+  std::array<double, odd_delay> odd_{};
+  std::size_t odd_position_ = 0;
+};
+
 inline constexpr int first_stage_order = 31;
 inline constexpr int second_stage_order = 7;
 inline constexpr double halfband_kaiser_beta = 10.0;
@@ -222,8 +304,7 @@ public:
   void reset() noexcept {
     first_up_.reset();
     first_down_.reset();
-    second_up_.reset();
-    second_down_.reset();
+    second_.reset();
     pending_ = 0.0;
   }
 
@@ -245,11 +326,14 @@ public:
       const double wet1 = nonlinearity(up1);
       return static_cast<Sample>(first_down_.process(wet0, wet1));
     }
-    const double down0 = run_second_stage(up0, nonlinearity);
-    const double down1 = run_second_stage(up1, nonlinearity);
+    std::array<double, 4> wet = second_.interpolate(up0, up1);
+    for (double &sample : wet) {
+      sample = nonlinearity(sample);
+    }
+    const auto down = second_.decimate(wet);
     const double delayed = pending_;
-    pending_ = down1;
-    return static_cast<Sample>(first_down_.process(delayed, down0));
+    pending_ = down[1];
+    return static_cast<Sample>(first_down_.process(delayed, down[0]));
   }
 
   template <std::floating_point Sample, typename Nonlinearity>
@@ -271,21 +355,10 @@ public:
   }
 
 private:
-  template <typename Nonlinearity>
-  double run_second_stage(double input, Nonlinearity &nonlinearity) noexcept {
-    double up0 = 0.0;
-    double up1 = 0.0;
-    second_up_.process(input, up0, up1);
-    const double wet0 = nonlinearity(up0);
-    const double wet1 = nonlinearity(up1);
-    return second_down_.process(wet0, wet1);
-  }
-
   OversamplingFactor factor_ = OversamplingFactor::two;
   detail::HalfbandInterpolator<detail::first_stage_order, detail::first_stage_taps> first_up_;
   detail::HalfbandDecimator<detail::first_stage_order, detail::first_stage_taps> first_down_;
-  detail::HalfbandInterpolator<detail::second_stage_order, detail::second_stage_taps> second_up_;
-  detail::HalfbandDecimator<detail::second_stage_order, detail::second_stage_taps> second_down_;
+  detail::HalfbandInnerStage<detail::second_stage_order, detail::second_stage_taps> second_;
   double pending_ = 0.0;
 };
 

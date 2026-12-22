@@ -43,6 +43,11 @@ if(BUILD_TESTING)
     vespera_dsp_warnings(vespera_dsp_${suite}_test)
     add_test(NAME dsp_${suite} COMMAND vespera_dsp_${suite}_test)
   endforeach()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
+    # Which multiply-adds are fused, and so the recorded rounding, depends on these flags.
+    target_compile_options(vespera_dsp_oversampling_test PRIVATE -O3 -ffp-contract=on)
+    target_compile_definitions(vespera_dsp_oversampling_test PRIVATE VESPERA_DSP_RECORDED_OUTPUT)
+  endif()
   add_executable(vespera_dsp_pitch_test tests/pitch_test.cpp
     ../tests/support/allocation_counter.cpp)
   target_include_directories(vespera_dsp_pitch_test PRIVATE ../tests/support)

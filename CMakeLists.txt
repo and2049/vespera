@@ -60,8 +60,8 @@ endif()
 set(AUDIO_ENGINE_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(AUDIO_ENGINE_BUILD_TESTS ${VESPERA_UPSTREAM_TESTS} CACHE BOOL "" FORCE)
 FetchContent_Declare(audio_io_core
-  URL https://github.com/and2049/audio-io-core/releases/download/v0.3.3/audio-io-core-0.3.3.tar.gz
-  URL_HASH SHA256=1db8adaec047c09d3e253875b350749407932c5e1ba299809b345d74ce9bb219
+  URL https://github.com/and2049/audio-io-core/releases/download/v0.3.4/audio-io-core-0.3.4.tar.gz
+  URL_HASH SHA256=001e6f0fb20bd4e5f5ec3b5af27b09c1753c0144be0183bfd041158cdff5c410
   DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 FetchContent_MakeAvailable(audio_io_core)
@@ -118,6 +118,9 @@ add_library(vespera_app_audio SHARED src/app_audio.cpp)
 target_link_libraries(vespera_app_audio PRIVATE vespera_audio nlohmann_json::nlohmann_json)
 if(APPLE)
   target_link_libraries(vespera_app_audio PRIVATE "-framework CoreMIDI" "-framework CoreFoundation")
+  # The static libraries it absorbs have default visibility; only the entry point is its interface.
+  target_link_options(vespera_app_audio PRIVATE "LINKER:-exported_symbol,_vespera_app_audio_entry"
+    "LINKER:-dead_strip")
 endif()
 set_target_properties(vespera_app_audio PROPERTIES CXX_VISIBILITY_PRESET hidden
   VISIBILITY_INLINES_HIDDEN ON)

@@ -4,6 +4,7 @@
 #include <vespera/dsp/smoothing.hpp>
 #include <vespera/kit/parameters.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -37,13 +38,20 @@ public:
   // processor reads directly every frame.
   void exclude(size_t index) noexcept { tracked_[index] = false; }
 
-  void set(size_t index, double value) noexcept { smoothers_[index].set_target(value); }
+  void set(size_t index, double value) noexcept {
+    const double before = smoothers_[index].current();
+    smoothers_[index].set_target(value);
+    ramping_ = ramping_ || smoothers_[index].active();
+    // A control without smoothing arrives at once and is never active.
+    dirty_ = dirty_ || (tracked_[index] && smoothers_[index].current() != before);
+  }
 
   // Settles every control at its target and requests a refresh on the next frame.
   void reset() noexcept {
     for (auto &smoother : smoothers_) {
       smoother.reset(smoother.target());
     }
+    ramping_ = false;
     countdown_ = 0;
     dirty_ = true;
   }
@@ -52,15 +60,21 @@ public:
   // coefficients from the current values now: on the first frame of each cadence period in
   // which a tracked control moved since the previous refresh.
   bool advance() noexcept {
-    for (size_t i = 0; i < N; ++i) {
-      dirty_ = dirty_ || (tracked_[i] && smoothers_[i].active());
-      smoothers_[i].process();
+    if (ramping_) {
+      bool moved = dirty_;
+      for (size_t i = 0; i < N; ++i) {
+        moved = moved || (tracked_[i] && smoothers_[i].active());
+        smoothers_[i].process();
+      }
+      dirty_ = moved;
     }
     bool refresh = false;
     if (countdown_ == 0) {
       refresh = dirty_;
       dirty_ = false;
       countdown_ = cadence_;
+      ramping_ = ramping_ && std::any_of(smoothers_.begin(), smoothers_.end(),
+                                         [](const auto &smoother) { return smoother.active(); });
     }
     --countdown_;
     return refresh;
@@ -91,6 +105,8 @@ private:
   uint32_t cadence_;
   uint32_t countdown_ = 0;
   bool dirty_ = false;
+  // True while any control is active, and until the next cadence boundary after the last settles.
+  bool ramping_ = false;
 };
 
 }

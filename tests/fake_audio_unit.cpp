@@ -249,6 +249,7 @@ OSStatus render(void *instance, AudioUnitRenderActionFlags *flags, const AudioTi
     unit.scratch[c].resize(frames);
     pulled.buffers[c] = {1, frames * UInt32(sizeof(float)), unit.scratch[c].data()};
   }
+  counters().rendered_frames += static_cast<int>(frames);
   const auto status = unit.input.inputProc(unit.input.inputProcRefCon, flags, timestamp, 0, frames,
                                            reinterpret_cast<AudioBufferList *>(&pulled));
   if (status != noErr) {

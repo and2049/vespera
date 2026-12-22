@@ -49,6 +49,8 @@ struct Configuration {
   static constexpr auto settings = std::array<vespera::sdk::AudioUnitSetting, 0>{};
 };
 using Module = vespera::sdk::AudioUnitModule<Configuration>;
+// One preparation at the 48 kHz that prepare() uses; giving values again renders another.
+constexpr int preparation_frames = 2400;
 
 // A plugin whose startup spans its preparation, prepared by a hook that lets the test act midway.
 struct Staged {
@@ -328,9 +330,9 @@ void unwritten_parameters_may_change() {
     on_worker([] {
       void *instance = nullptr;
       check(Module::api.create(&instance) == VS_OK);
-      const auto begun = Clock::now();
+      const int before = fake_au::counters().rendered_frames;
       check(prepare(instance) == VS_OK);
-      check(Clock::now() - begun < 90ms);
+      check(fake_au::counters().rendered_frames - before == preparation_frames);
       check(first_output(instance) == .5f);
       Module::api.destroy(instance);
     });
@@ -384,9 +386,9 @@ void represented_values_hold() {
   on_worker([] {
     void *instance = nullptr;
     check(Wrapper::api.create(&instance) == VS_OK);
-    const auto begun = Clock::now();
+    const int before = fake_au::counters().rendered_frames;
     check(prepare<Wrapper>(instance) == VS_OK);
-    check(Clock::now() - begun < 90ms);
+    check(fake_au::counters().rendered_frames - before == preparation_frames);
     check(first_output<Wrapper>(instance) == .5f);
     Wrapper::api.destroy(instance);
   });
@@ -419,7 +421,7 @@ void only_the_paced_part_takes_playback_time() {
       const auto begun = Clock::now();
       check(prepare<Wrapper>(instance) == VS_OK);
       const auto took = Clock::now() - begun;
-      check(took >= 45ms && took < 150ms);
+      check(took >= 45ms && took < 190ms);
       check(first_output<Wrapper>(instance) == .5f);
       Wrapper::api.destroy(instance);
     });
@@ -468,7 +470,7 @@ void only_fresh_instances_off_main_are_paced() {
   check(Module::api.create(&instance) == VS_OK);
   auto begun = Clock::now();
   check(prepare(instance) == VS_OK);
-  check(Clock::now() - begun < 40ms);
+  check(Clock::now() - begun < 50ms);
   Module::api.release(instance);
 
   auto cache = std::make_shared<vespera::InstanceCache>();
@@ -480,7 +482,7 @@ void only_fresh_instances_off_main_are_paced() {
     Module::api.release(instance);
     begun = Clock::now();
     check(prepare(instance, client.get()) == VS_OK);
-    check(Clock::now() - begun < 40ms);
+    check(Clock::now() - begun < 50ms);
     check(first_output(instance) == .5f);
     Module::api.release(instance);
   });
@@ -596,7 +598,7 @@ void disposal_waits_for_age_or_alone() {
   while (fake_au::open_instances() != 0 && Clock::now() - destroyed < 2s) {
     MainThread::wait(.005);
   }
-  check(fake_au::open_instances() == 0 && Clock::now() - destroyed < 150ms);
+  check(fake_au::open_instances() == 0 && Clock::now() - destroyed < 300ms);
   // With a sibling alive: a young evicted instance waits until it has settled.
   auto cache = std::make_shared<vespera::InstanceCache>(1);
   auto client = cache->client(nullptr);

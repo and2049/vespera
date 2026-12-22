@@ -4,9 +4,11 @@
 #include "support.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <complex>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <numbers>
@@ -489,6 +491,30 @@ void test_nested_filter_rate_limits() {
   filter.reset();
 }
 
+#if defined(VESPERA_DSP_RECORDED_OUTPUT) && defined(__aarch64__)
+// The rounding of the filter sums depends on which multiply-adds the compiler fuses. These hashes
+// fail when a new compiler or an edit changes the output, even inaudibly.
+void test_output_matches_recording() {
+  const auto shaper = [](double x) noexcept { return x / (1.0 + std::abs(x)); };
+  const std::pair<OversamplingFactor, std::uint64_t> recordings[] = {
+      {OversamplingFactor::two, 0xd9b88e9f86a3e9ceull},
+      {OversamplingFactor::four, 0x2fd252ab54984749ull}};
+  for (const auto &[factor, recorded] : recordings) {
+    Oversampler oversampler(factor);
+    std::uint64_t hash = 14695981039346656037ull;
+    for (double x : noise(20000, 11)) {
+      hash ^= std::bit_cast<std::uint64_t>(oversampler.process(x, shaper));
+      hash *= 1099511628211ull;
+    }
+    if (hash != recorded) {
+      std::fprintf(stderr, "%s: ratio %d hash %016llx\n", current_test, ratio_of(factor),
+                   static_cast<unsigned long long>(hash));
+    }
+    CHECK(hash == recorded);
+  }
+}
+#endif
+
 }
 
 int main() {
@@ -511,5 +537,8 @@ int main() {
   for (const auto &[name, test] : tests) {
     run(name, test);
   }
+#if defined(VESPERA_DSP_RECORDED_OUTPUT) && defined(__aarch64__)
+  run("output_matches_recording", test_output_matches_recording);
+#endif
   return finish("oversampling");
 }

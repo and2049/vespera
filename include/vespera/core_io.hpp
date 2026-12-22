@@ -163,8 +163,11 @@ private:
   void reset_input() noexcept;
   void reset_output() noexcept;
   float gate(GateChannel &channel, float sample) noexcept;
-  void gate_block(GateChannel &channel, const float *input, float *output, uint32_t frames,
-                  float gain) noexcept;
+  bool gate_idle(const GateChannel &channel) const noexcept;
+  template <uint32_t channels>
+  void track_envelopes(const float *const *samples, uint32_t frames) noexcept;
+  void gate_block(const float *const *inputs, float *const *outputs, uint32_t channels,
+                  uint32_t frames, float gain) noexcept;
   float read_pitch(uint32_t channel, double delay) const noexcept;
   static PitchDirection direction_for(double ratio) noexcept;
   void engage_pitch() noexcept;

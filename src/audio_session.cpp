@@ -108,20 +108,64 @@ struct BlockLevel {
   uint64_t clipped = 0;
 };
 
-BlockLevel measure(const float *samples, uint32_t frames) noexcept {
-  BlockLevel level;
-  double energy = 0.0;
+// Levels of one to max_metered_channels planar channels over a block.
+constexpr uint32_t max_metered_channels = 2;
+
+struct SignalLevel {
+  std::array<BlockLevel, max_metered_channels> channels{};
+  // Largest magnitude among the samples that are numbers, not limited to the meter ceiling.
+  float peak = 0.0f;
+  bool finite = true;
+};
+
+// The magnitude a meter shows: at most the ceiling, which also stands in for a NaN.
+float metered_magnitude(float sample) noexcept {
+  const float magnitude = std::fabs(sample);
+  return magnitude < meter_ceiling ? magnitude : meter_ceiling;
+}
+
+uint32_t clipped_samples(const float *samples, uint32_t frames) noexcept {
+  uint32_t clipped = 0;
   for (uint32_t i = 0; i < frames; ++i) {
-    const float sample = samples[i];
-    const float magnitude =
-        std::isfinite(sample) ? std::min(std::fabs(sample), meter_ceiling) : meter_ceiling;
-    if (!(std::fabs(sample) < 1.0f)) {
-      ++level.clipped;
-    }
-    level.peak = std::max(level.peak, magnitude);
-    energy += static_cast<double>(magnitude) * magnitude;
+    clipped += static_cast<uint32_t>(!(std::fabs(samples[i]) < 1.0f));
   }
-  level.energy = static_cast<uint64_t>(energy * meter_energy_scale + 0.5);
+  return clipped;
+}
+
+// Each channel's energy is summed in frame order, so its rounding is that of the channel alone;
+// the channels advance side by side because one ordered sum is bound by the addition's latency.
+template <uint32_t channels>
+void measure_energy(const float *const *samples, uint32_t frames, SignalLevel &level) noexcept {
+  std::array<double, channels> energy{};
+  for (uint32_t i = 0; i < frames; ++i) {
+    for (uint32_t channel = 0; channel < channels; ++channel) {
+      const double magnitude = metered_magnitude(samples[channel][i]);
+      energy[channel] += magnitude * magnitude;
+    }
+  }
+  for (uint32_t channel = 0; channel < channels; ++channel) {
+    level.channels[channel].energy =
+        static_cast<uint64_t>(energy[channel] * meter_energy_scale + 0.5);
+  }
+}
+
+SignalLevel measure(const float *const *samples, uint32_t channels, uint32_t frames) noexcept {
+  SignalLevel level;
+  for (uint32_t channel = 0; channel < channels; ++channel) {
+    BlockLevel &block = level.channels[channel];
+    const float peak = detail::peak_magnitude(samples[channel], frames);
+    block.clipped = clipped_samples(samples[channel], frames);
+    // A sample that is not finite counts as clipped, so only a clipped block needs the scan.
+    const bool finite = block.clipped == 0 || detail::finite_samples(samples[channel], frames);
+    block.peak = finite ? std::min(peak, meter_ceiling) : meter_ceiling;
+    level.peak = std::max(level.peak, peak);
+    level.finite = level.finite && finite;
+  }
+  if (channels == 2) {
+    measure_energy<2>(samples, frames, level);
+  } else {
+    measure_energy<1>(samples, frames, level);
+  }
   return level;
 }
 
@@ -540,8 +584,7 @@ struct AudioSession::CallbackState {
     return output_mute.load(std::memory_order_acquire) == OutputMute::muted ? 0 : mute_ramp_frames;
   }
 
-  void meter(uint32_t channel, const float *samples, uint32_t block_frames) noexcept {
-    const BlockLevel level = measure(samples, block_frames);
+  void meter(uint32_t channel, const BlockLevel &level) noexcept {
     raise_peak(meter_peaks[channel], level.peak);
     meter_totals[energy_base + channel] += level.energy;
     meter_totals[clipped_base + channel] += level.clipped;
@@ -705,22 +748,15 @@ void apply_pending_settings(AudioSession::CallbackState &state, uint32_t flags) 
 // Meters the block's inputs and raises the interval peak; returns whether every input sample
 // is finite.
 bool meter_inputs(AudioSession::CallbackState &state, const ae_audio_block &block) noexcept {
-  float input_peak = 0.0f;
-  bool input_finite = true;
-  for (uint32_t channel = 0; channel < block.input_channels; ++channel) {
-    input_peak =
-        std::max(input_peak, vespera::detail::peak_magnitude(block.inputs[channel], block.frames));
-    input_finite =
-        input_finite && vespera::detail::finite_samples(block.inputs[channel], block.frames);
-  }
-  if (input_peak > state.input_peak.load(std::memory_order_relaxed)) {
-    state.input_peak.store(input_peak, std::memory_order_relaxed);
+  const SignalLevel level = measure(block.inputs, block.input_channels, block.frames);
+  if (level.peak > state.input_peak.load(std::memory_order_relaxed)) {
+    state.input_peak.store(level.peak, std::memory_order_relaxed);
   }
   for (uint32_t channel = 0; channel < block.input_channels; ++channel) {
-    state.meter(channel, block.inputs[channel], block.frames);
+    state.meter(channel, level.channels[channel]);
   }
   state.meter_totals[0] += block.frames;
-  return input_finite;
+  return level.finite;
 }
 
 // Runs the graph output through the core IO output stage, passes it to the take, adds the
@@ -900,22 +936,19 @@ ae_process_result process_stream(void *user, const ae_audio_block *block) noexce
     silence(*block);
     return AE_PROCESS_FAILED;
   }
-  if (!vespera::detail::finite_samples(output.data(), max_output_channels, frames)) {
+  const SignalLevel output_level = measure(output.data(), max_output_channels, frames);
+  if (!output_level.finite) {
     state.processing_failures.fetch_add(1, std::memory_order_relaxed);
     state.publish_meters();
     silence(*block);
     return AE_PROCESS_FAILED;
   }
 
-  float output_peak = 0.0f;
-  for (uint32_t channel = 0; channel < max_output_channels; ++channel) {
-    output_peak = std::max(output_peak, vespera::detail::peak_magnitude(output[channel], frames));
-  }
-  if (output_peak > state.output_peak.load(std::memory_order_relaxed)) {
-    state.output_peak.store(output_peak, std::memory_order_relaxed);
+  if (output_level.peak > state.output_peak.load(std::memory_order_relaxed)) {
+    state.output_peak.store(output_level.peak, std::memory_order_relaxed);
   }
   for (uint32_t channel = 0; channel < max_output_channels; ++channel) {
-    state.meter(output_meter_base + channel, output[channel], frames);
+    state.meter(output_meter_base + channel, output_level.channels[channel]);
   }
   state.meter_totals[1] += frames;
   state.publish_meters();

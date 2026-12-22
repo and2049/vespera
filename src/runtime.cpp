@@ -1412,13 +1412,7 @@ private:
         }
       }
     }
-    for (uint32_t c = 0; c < block.channels; ++c) {
-      if (!std::all_of(block.inputs[c], block.inputs[c] + block.frames,
-                       [](float sample) { return std::isfinite(sample); })) {
-        return false;
-      }
-    }
-    return true;
+    return detail::finite_samples(block.inputs, block.channels, block.frames);
   }
 
   bool resolve_events(const Block &block, std::span<const Event> events) noexcept {

@@ -23,6 +23,7 @@ constexpr double pitch_mix_seconds = 0.02;
 constexpr double semitone_glide_seconds = 0.03;
 constexpr uint32_t pitch_min_delay = 2;
 constexpr double gate_hysteresis_db = 6.0;
+constexpr float envelope_floor = 1e-20f;
 constexpr double gate_envelope_release_seconds = 0.03;
 constexpr double gate_attack_seconds = 0.0005;
 constexpr double gate_release_seconds = 0.02;
@@ -403,8 +404,9 @@ void CoreIoProcessor::silence(float *const *outputs, uint32_t channels, uint32_t
 
 float CoreIoProcessor::gate(GateChannel &channel, float sample) noexcept {
   const float level = std::abs(sample);
-  channel.envelope = level > channel.envelope ? level : channel.envelope * envelope_release_;
-  if (channel.envelope < 1e-20f) {
+  const float released = channel.envelope * envelope_release_;
+  channel.envelope = level > channel.envelope ? level : released;
+  if (channel.envelope < envelope_floor) {
     channel.envelope = 0.0f;
   }
 
@@ -438,29 +440,58 @@ float CoreIoProcessor::gate(GateChannel &channel, float sample) noexcept {
   return sample * channel.gain;
 }
 
-// One channel of a block at a constant input gain. A gate that is switched off and fully open
-// passes its input unchanged and only tracks the envelope, which leaves the scaling a loop the
-// compiler vectorizes.
-void CoreIoProcessor::gate_block(GateChannel &channel, const float *input, float *output,
-                                 uint32_t frames, float gain) noexcept {
-  const bool transparent = !settings_.gate_enabled && channel.state == GateState::open &&
-                           channel.gain == 1.0f && channel.hold_remaining == gate_hold_frames_;
-  if (!transparent) {
-    for (uint32_t n = 0; n < frames; ++n) {
-      output[n] = gate(channel, finite_or_zero(input[n]) * gain);
+// Whether a channel's gate is switched off and fully open, so it passes its input unchanged and
+// only tracks the envelope.
+bool CoreIoProcessor::gate_idle(const GateChannel &channel) const noexcept {
+  return !settings_.gate_enabled && channel.state == GateState::open && channel.gain == 1.0f &&
+         channel.hold_remaining == gate_hold_frames_;
+}
+
+// The envelopes gate() would leave for idle gates that passed `samples`. The channels advance side
+// by side because each envelope is one dependent chain of operations.
+template <uint32_t channels>
+void CoreIoProcessor::track_envelopes(const float *const *samples, uint32_t frames) noexcept {
+  const float release = envelope_release_;
+  std::array<float, channels> envelopes;
+  for (uint32_t c = 0; c < channels; ++c) {
+    envelopes[c] = gates_[c].envelope;
+  }
+  for (uint32_t n = 0; n < frames; ++n) {
+    for (uint32_t c = 0; c < channels; ++c) {
+      const float level = std::abs(samples[c][n]);
+      const float released = envelopes[c] * release;
+      envelopes[c] = level > envelopes[c] ? level : released;
+    }
+  }
+  // An envelope below the floor stays below it until a louder sample replaces it, so flushing it
+  // once here ends the block at the same value as flushing it after every frame.
+  for (uint32_t c = 0; c < channels; ++c) {
+    gates_[c].envelope = envelopes[c] < envelope_floor ? 0.0f : envelopes[c];
+  }
+}
+
+// A block at a constant input gain, a channel at a time.
+void CoreIoProcessor::gate_block(const float *const *inputs, float *const *outputs,
+                                 uint32_t channels, uint32_t frames, float gain) noexcept {
+  if (std::all_of(gates_, gates_ + channels,
+                  [this](const GateChannel &channel) { return gate_idle(channel); })) {
+    for (uint32_t c = 0; c < channels; ++c) {
+      scale_finite(inputs[c], outputs[c], frames, gain);
+    }
+    if (channels == 2) {
+      track_envelopes<2>(outputs, frames);
+    } else {
+      track_envelopes<1>(outputs, frames);
     }
     return;
   }
-  scale_finite(input, output, frames, gain);
-  float envelope = channel.envelope;
-  for (uint32_t n = 0; n < frames; ++n) {
-    const float level = std::abs(output[n]);
-    envelope = level > envelope ? level : envelope * envelope_release_;
-    if (envelope < 1e-20f) {
-      envelope = 0.0f;
+  for (uint32_t c = 0; c < channels; ++c) {
+    GateChannel local = gates_[c];
+    for (uint32_t n = 0; n < frames; ++n) {
+      outputs[c][n] = gate(local, finite_or_zero(inputs[c][n]) * gain);
     }
+    gates_[c] = local;
   }
-  channel.envelope = envelope;
 }
 
 float CoreIoProcessor::read_pitch(uint32_t channel, double delay) const noexcept {
@@ -503,9 +534,7 @@ bool CoreIoProcessor::process_input(const float *const *inputs, float *const *ou
   if (!pitch_available && !input_gain_.active() &&
       channelwise(inputs, channels, outputs, channels, frames)) {
     const auto gain = static_cast<float>(input_gain_.current());
-    for (uint32_t c = 0; c < channels; ++c) {
-      gate_block(gates_[c], inputs[c], outputs[c], frames, gain);
-    }
+    gate_block(inputs, outputs, channels, frames, gain);
     pitch_write_ = (pitch_write_ + frames) & pitch_mask_;
     return true;
   }

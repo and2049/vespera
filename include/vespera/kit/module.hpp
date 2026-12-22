@@ -399,26 +399,47 @@ template <class Config> class Module {
     return next;
   }
 
-  static void run_frames(Instance &instance, const vs_process_block &block,
-                         const detail::MidiEvents &midi) noexcept {
+  // Renders the frames from start up to end, which hold no events after start.
+  template <uint32_t Channels>
+  static void run_span(Instance &instance, const vs_process_block &block, uint32_t start,
+                       uint32_t end) noexcept {
     Engine &engine = *instance.engine;
-    Cursor cursor;
-    for (uint32_t frame = 0; frame < block.frames; ++frame) {
-      dispatch(instance, block, midi, cursor, frame);
+    std::array<const float *, Channels> inputs;
+    std::array<float *, Channels> outputs;
+    std::copy_n(block.inputs, Channels, inputs.begin());
+    std::copy_n(block.outputs, Channels, outputs.begin());
+    const bool has_works = instance.link.has_works();
+    for (uint32_t frame = start; frame < end; ++frame) {
       Frame input{};
-      for (uint32_t c = 0; c < block.channels; ++c) {
-        input[c] = admit(block.inputs[c][frame]);
+      for (uint32_t c = 0; c < Channels; ++c) {
+        input[c] = admit(inputs[c][frame]);
       }
       Frame output = engine.processor.process_frame(input);
       if constexpr (exact) {
         output = engine.bypass.process(input, output);
       }
-      for (uint32_t c = 0; c < block.channels; ++c) {
-        block.outputs[c][frame] = output[c];
+      for (uint32_t c = 0; c < Channels; ++c) {
+        outputs[c][frame] = output[c];
       }
-      if (instance.link.has_works()) {
+      if (has_works) {
         instance.link.advance(1);
       }
+    }
+  }
+
+  static void run_frames(Instance &instance, const vs_process_block &block,
+                         const detail::MidiEvents &midi) noexcept {
+    Cursor cursor;
+    uint32_t start = 0;
+    while (start < block.frames) {
+      dispatch(instance, block, midi, cursor, start);
+      const uint32_t end = next_event(block, midi, cursor);
+      if (block.channels == 1) {
+        run_span<1>(instance, block, start, end);
+      } else {
+        run_span<2>(instance, block, start, end);
+      }
+      start = end;
     }
   }
 

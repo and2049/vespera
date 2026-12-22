@@ -544,6 +544,17 @@ void test_controls() {
   }
   controls.set(2, 1.0f);
   CHECK(controls[2] == 1.0 && !controls.active(2));
+  const auto refreshes_after = [&](float value) {
+    controls.set(2, value);
+    int count = 0;
+    for (int frame = 0; frame < 64; ++frame) {
+      count += controls.advance() ? 1 : 0;
+    }
+    return count;
+  };
+  CHECK(refreshes_after(1.0f) == 1);
+  CHECK(refreshes_after(1.0f) == 0);
+  CHECK(refreshes_after(0.0f) == 1);
 
   const std::array<double, 3> precise{0.3, 0.7, 0.45};
   kit::Controls<3> offline(table, 48000, precise, 16);
